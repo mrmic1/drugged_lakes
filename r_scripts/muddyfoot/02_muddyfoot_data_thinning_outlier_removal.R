@@ -1,189 +1,159 @@
 #==============================================================================
-# Lake Muddyfoot Detection Data - Outlier Removal and Temporal Thinning
+# Lake Muddyfoot - Location error, outlier removal and temporal thinning
 #==============================================================================
-# Purpose: Remove outliers, thin data, and filter mortality events
 # Author: Marcus Michelangeli
 #
-# Input files:
-#   - ./data/tracks_filtered/muddyfoot/01_muddyfoot_sub.rds
-#   - ./data/lake_coords/lake_muddyfoot_polygon.gpkg
-#   - ./data/pike_deaths.csv
+# Steps:
+#   1. Load 01_muddyfoot_sub.rds and check fish IDs, species and treatment
+#   2. Build ctmm telemetry objects and fit the location-error model (UERE)
+#      on the reference tag, by location-error class (audit A02-01)
+#   3. Remove positions outside the shoreline that their error cannot explain
+#      (audit A01-04), then positions implying physically impossible speeds
+#      (> 10 body lengths per second; audit A02-03)
+#   4. Save the outlier-filtered positions (02_muddyfoot_sub.rds)
+#   5. Thin to one position per 30-s clock interval, keeping the most precise
+#      position in each interval, to speed up ctmm (03_muddyfoot_sub.rds)
+#   6. Write per-fish filter and coverage (gap) tables
+#   7. Optional: daily trajectory plots
 #
-# Output:
-#   - ./data/telem_obj/muddyfoot/muddyfoot_UERE.rds
-#   - ./data/telem_obj/muddyfoot/[species]_muddyfoot_tel_unthinned.rds (3 files)
-#   - ./data/tracks_filtered/muddyfoot/02_muddyfoot_sub.rds
-#   - ./data/tracks_filtered/muddyfoot/03_muddyfoot_sub.rds
-#   - ./data/lake_coords/muddyfoot_boundary_coordinates.csv (NEW)
-#   - ./data/lake_coords/muddyfoot_lake_data.rds (NEW)
-#   - ./daily_trajectory_plots/muddyfoot/[individual]_daily_trajectory_plot.png
+# Mortality is NOT handled here (see 06_muddyfoot_filter_tracks_post_mortality.R).
+# Exploratory checks of reference-tag error and step length vs time lag (the
+# former sections 1-2) are in muddyfoot_reference_tag_error_diagnostics.R.
+#
+# Coordinates in 02/03_sub:
+#   longitude/latitude (02) and Long/Lat (03): WGS84 degrees.
+#   x/y: metres in ctmm's two-point equidistant projection centred on the
+#        geometric median of all fish (NOT UTM; transform before mixing with
+#        UTM layers).
+#   t: seconds since 1970-01-01 UTC.
+#   VAR.xy: per-axis location-error variance (m^2) = (class UERE * HDOP)^2 / 2.
+#   err95_m: radius (m) of the 95% location-error circle = sqrt(VAR.xy * chi2_2,0.95).
+#   error_class: location-error class (receivers used x period).
 #==============================================================================
 
-# Load required libraries ---------------------------------------------------
 library(data.table)
-library(tidyverse)
 library(ctmm)
 library(sf)
-library(parallel)
-library(foreach)
-library(doParallel)
-library(geosphere)
-library(move2)
+library(ggplot2)
 
-# Set timezone globally -----------------------------------------------------
-Sys.setenv(TZ = 'Europe/Stockholm')
+Sys.setenv(TZ = "Europe/Stockholm")
 
-# Define file paths ---------------------------------------------------------
+#==============================================================================
+# 0. PATHS AND CONSTANTS
+#==============================================================================
+
 filtered_data_path <- "./data/tracks_filtered/muddyfoot/"
-ctmm_path <- "./data/ctmm_fits/"
-telem_path <- "./data/telem_obj/muddyfoot/"
-polygon_path <- "./data/lake_params/polygons/"
-rec_loc_path <- "./data/lake_params/reciever_and_habitat_locations/"
-plot_output_path <- "./daily_trajectory_plots/muddyfoot/"
+telem_path         <- "./data/telem_obj/muddyfoot/"
+biometrics_path    <- "./data/fish_biometrics/"
+polygon_path       <- "./data/lake_params/polygons/"
+plot_output_path   <- "./figures/muddyfoot/daily_trajectories/"
+log_path           <- "./outputs/muddyfoot/logs/"
 
-# Import data ---------------------------------------------------------------
-muddyfoot_sub <- readRDS(paste0(filtered_data_path, '01_muddyfoot_sub.rds'))
-muddyfoot_sub_dt <- as.data.table(muddyfoot_sub)
-muddyfoot_polygon <- st_read(paste0(polygon_path, "muddyfoot_polygon.gpkg"))
+reference_id <- "FReference"
 
-message("Imported ", nrow(muddyfoot_sub_dt), " detections for ", 
-        n_distinct(muddyfoot_sub_dt$individual_ID), " individuals")
+# Location-error classes: receivers used (3 vs 4+) x period length
+error_period_days <- 7
+
+# Shoreline filter: keep a position outside the polygon if
+# dist_outside_m <= min(shore_z * error SD, shore_max_m)
+shore_z     <- 1.96
+shore_max_m <- 5
+
+# Speed filter: remove only positions implying physically
+# impossible movement. Each fish's cap = burst_speed_bl_s body lengths per
+# second x its own total length. About 10 body lengths per second is the
+# commonly cited upper limit of fish burst swimming, reached only for
+# fractions of a second (Wardle 1975, Nature 255:725-727; Videler 1993, Fish
+# Swimming). outlie() speeds are straight-line, error-corrected speeds over
+# whole sampling intervals (~2 s), so a fish cannot exceed this cap over an
+# interval. (Previously: species Ucrit values for Iberian fish, 0.82-0.98 m/s,
+# which also removed real fast movement.)
+burst_speed_bl_s <- 10
+
+# Temporal thinning: keep the most precise position in each clock interval
+thinning_interval_s <- 30
+
+# Gap length counted in the coverage table (hours)
+gap_threshold_h <- 1
+
+make_daily_plots <- TRUE
 
 #==============================================================================
-# 1. ESTIMATE LOCATION ERROR FROM REFERENCE TAG
+# 1. LOAD DATA AND CHECK IDS
 #==============================================================================
 
-# Extract reference tag detections ------------------------------------------
-ref <- muddyfoot_sub_dt[individual_ID == "FReference"]
-message("\n=== Reference Tag Analysis ===")
-message("Reference tag detections: ", nrow(ref)) #22467
+muddyfoot_sub <- readRDS(paste0(filtered_data_path, "01_muddyfoot_sub.rds"))
+if (inherits(muddyfoot_sub, "sf")) muddyfoot_sub <- st_drop_geometry(muddyfoot_sub)
+setDT(muddyfoot_sub)
+setorder(muddyfoot_sub, individual_ID, timestamp_cest)
 
-# Known fixed coordinates of reference tag ---------------------------------
-# Reference receiver number
-unique(ref$FullId)
-#"H170-1802-65066"
+message("Imported ", nrow(muddyfoot_sub), " detections for ",
+        uniqueN(muddyfoot_sub$individual_ID), " IDs (fish + reference)")
 
-# Get the coordinates for the location of the reference receiver
-rec_locs <- fread(paste0(rec_loc_path, "muddyfoot_rec_hab_locations.csv"))
-ref_coords <- rec_locs %>% filter(ID == 'ref')
+# Expected fish: Lake A biometrics minus documented exclusions ---------------
+biometrics <- fread(paste0(biometrics_path, "biometric_data.csv"))[Lake == "Muddyfoot"]
+biometrics[, individual_ID := paste0("F", sub(".*-", "", `Tag Number`))]
+exclusions <- fread(paste0(biometrics_path, "muddyfoot_exclusions.csv"))[lake == "Muddyfoot"]
+expected <- biometrics[!individual_ID %in% exclusions$individual_ID,
+                       .(individual_ID, Species, Treatment)]
 
-# Function to parse DMS string and convert to decimal degrees
-parse_dms_to_decimal <- function(dms_string) {
-  # Remove direction letters (N, S, E, W) and clean the string
-  dms_clean <- gsub("[NSEW]", "", dms_string)
-  
-  # Extract degrees, minutes, and seconds using regex
-  # Pattern matches: number followed by degree symbol (or �), then minutes with ', then seconds with "
-  pattern <- "([0-9]+)[°�]([0-9]+)'([0-9.]+)\""
-  matches <- regmatches(dms_clean, regexec(pattern, dms_clean))[[1]]
-  
-  if(length(matches) == 4) {
-    degrees <- as.numeric(matches[2])
-    minutes <- as.numeric(matches[3])
-    seconds <- as.numeric(matches[4])
-    
-    decimal <- degrees + minutes/60 + seconds/3600
-    
-    # Apply negative sign if South or West
-    if(grepl("[SW]", dms_string)) {
-      decimal <- -decimal
-    }
-    
-    return(decimal)
-  } else {
-    stop("Could not parse DMS string: ", dms_string)
-  }
-}
+observed <- unique(muddyfoot_sub[individual_ID != reference_id,
+                                 .(individual_ID, Species, Treatment)])
+id_check <- merge(observed, expected, by = "individual_ID", all = TRUE,
+                  suffixes = c("_data", "_biometrics"))
 
-# Extract coordinates from ref_coords dataframe
-true_lat <- parse_dms_to_decimal(ref_coords$Latitude)
-true_long <- parse_dms_to_decimal(ref_coords$Longitude)
+stopifnot(
+  "Reference tag missing from 01_sub" = reference_id %in% muddyfoot_sub$individual_ID,
+  "A fish has more than one species or treatment" = !anyDuplicated(observed$individual_ID),
+  "Fish IDs differ from biometrics minus exclusions" =
+    !anyNA(id_check$Species_data) && !anyNA(id_check$Species_biometrics),
+  "Species differs from biometrics" =
+    all(id_check$Species_data == id_check$Species_biometrics),
+  "Treatment differs from biometrics" =
+    all(id_check$Treatment_data == id_check$Treatment_biometrics),
+  "Missing nRxUsed (needed for error classes)" = !anyNA(muddyfoot_sub$nRxUsed),
+  "Missing dist_outside_m (needed for shoreline filter)" =
+    !anyNA(muddyfoot_sub[individual_ID != reference_id, dist_outside_m])
+)
 
-message("Reference tag coordinates:")
-message("  Latitude: ", round(true_lat, 7), "°N (", ref_coords$Latitude, ")")
-message("  Longitude: ", round(true_long, 7), "°E (", ref_coords$Longitude, ")")
+message("\n=== Fish by species x treatment (checked against biometrics) ===")
+print(dcast(observed[, .N, by = .(Species, Treatment)], Species ~ Treatment, value.var = "N"))
 
-# Calculate distance between each detection and true position (m) -----------
-ref[, error_dist_m := distHaversine(
-  cbind(Long, Lat),
-  cbind(true_long, true_lat)
+#==============================================================================
+# 2. TELEMETRY OBJECTS AND LOCATION-ERROR MODEL
+#==============================================================================
+
+# Location-error classes  --------------------------------------
+# The reference tag shows that VPS error, after scaling by HPE, is not
+# constant: it is larger for 3-receiver than for 4-5-receiver solutions, and
+# it increases over the experiment. Each position is given an error class:
+#   receivers used (3 vs 4+) x period (error_period_days long, counted from
+#   the analysis start = first fish position in 01_sub).
+# ctmm fits one UERE per class on the reference tag and applies it to fish
+# positions in the same class. 5-receiver fixes are pooled with 4-receiver
+# fixes because they are rare (about 4% of reference fixes).
+analysis_start <- min(muddyfoot_sub[individual_ID != reference_id, timestamp_cest])
+muddyfoot_sub[, error_class := paste0(
+  ifelse(nRxUsed >= 4, "rx4+", "rx3"), "_p",
+  floor(as.numeric(difftime(timestamp_cest, analysis_start, units = "days")) /
+          error_period_days) + 1
 )]
+stopifnot(all(muddyfoot_sub$timestamp_cest >= analysis_start))
 
-# Summarize positional error ------------------------------------------------
-message("\n=== Reference Tag Location Error (meters) ===")
-print(summary(ref$error_dist_m))
+message("\n=== Location-error classes (", error_period_days, "-day periods from ",
+        format(analysis_start, "%Y-%m-%d %H:%M %Z"), ") ===")
+print(table(muddyfoot_sub$error_class,
+            ifelse(muddyfoot_sub$individual_ID == reference_id, "reference", "fish")))
 
-sigma_error_med <- median(ref$error_dist_m, na.rm = TRUE)
-message("Median error: ", round(sigma_error_med, 4), " m")
+#rx3 - calculated from 3 recievers
+#p1 - weekly period (e.g. 24Sep - 1 Oct); p6 (29Oct - 30Oct), thus why values are much smaller
+#Most fish positions only come from 3 recievers
+#Fish position counts fall over time
 
 
-#==============================================================================
-# 2. ANALYZE MOVEMENT SCALE VS TIME LAG
-#==============================================================================
-# Purpose: Determine optimal temporal thinning interval where movement
-# is reliably distinguishable from location error
-
-# Select representative individuals (2 per species) -------------------------
-set.seed(123)  # For reproducibility
-selected_ids <- muddyfoot_sub_dt[
-  Species != "FReference",
-  .(individual_ID = sample(unique(individual_ID), min(2, .N))),
-  by = Species
-]$individual_ID
-
-subset_ids <- muddyfoot_sub_dt[individual_ID %in% selected_ids]
-setorder(subset_ids, individual_ID, timestamp_cest)
-
-# Calculate step metrics ----------------------------------------------------
-# Time difference between successive fixes (seconds)
-subset_ids[, dt_sec := as.numeric(
-  difftime(timestamp_cest, data.table::shift(timestamp_cest), units = "secs")
-), by = individual_ID]
-
-# Step length between successive fixes (m) using Haversine distance
-subset_ids[, step_dist_m := distHaversine(
-  cbind(data.table::shift(Long), data.table::shift(Lat)),
-  cbind(Long, Lat)
-), by = individual_ID]
-
-# Bin step lengths by time lag ----------------------------------------------
-# Define time lag bins (seconds)
-breaks <- c(0, 3, 7, 12, 18, 25, 40, 70, Inf)
-labels <- c("~2", "~5", "~10", "~15", "~20", "~30", ">30", ">70")
-
-subset_ids[!is.na(step_dist_m),
-           dt_bin := cut(dt_sec,
-                         breaks = breaks,
-                         labels = labels,
-                         include.lowest = TRUE)]
-
-# Summarize movement by time lag bin ----------------------------------------
-step_summary <- subset_ids[!is.na(step_dist_m),
-                           .(
-                             n_steps = .N,
-                             median_step = median(step_dist_m),
-                             mean_step = mean(step_dist_m),
-                             q25_step = quantile(step_dist_m, 0.25),
-                             q75_step = quantile(step_dist_m, 0.75)
-                           ),
-                           by = dt_bin]
-
-step_summary[, dt_bin := factor(dt_bin, levels = labels)]
-setorder(step_summary, dt_bin)
-
-# Calculate movement-to-error ratio -----------------------------------------
-step_summary[, movement_to_error := median_step / sigma_error_med]
-
-message("\n=== Movement vs Time Lag Analysis ===")
-print(step_summary)
-
-message("\nConclusion: Movement becomes most distinguishable from error at 30s+")
-
-#==============================================================================
-# 3. PREPARE DATA FOR OUTLIER DETECTION
-#==============================================================================
-
-# Convert to Movebank format for ctmm package ------------------------------
+# Movebank-format data frame ---------------------------------------------
+# HPE enters as GPS.HDOP, so the UERE converts it to metres.
+# GPS.fix.type is the column ctmm reads as the location class.
 muddyfoot_movebank <- with(
   muddyfoot_sub,
   data.frame(
@@ -201,11 +171,13 @@ muddyfoot_movebank <- with(
     "exp_stage" = Stage,
     "time_of_day" = time_of_day,
     "found_alive" = found_alive,
-    "known_predated" = known_predated
+    "known_predated" = known_predated,
+    "dist_outside_m" = dist_outside_m,  # distance outside lake polygon (m), from script 01
+    "nRxUsed" = nRxUsed,                 # receivers used in the position solution
+    "GPS.fix.type" = error_class
   )
 )
 
-# Convert to telemetry object -----------------------------------------------
 muddyfoot_tels <- as.telemetry(
   muddyfoot_movebank,
   timezone = "Europe/Stockholm",
@@ -213,453 +185,296 @@ muddyfoot_tels <- as.telemetry(
   projection = NULL,
   datum = "WGS84",
   keep = c("species", "weight", "total_length", "std_length", "treatment",
-           "date", "exp_stage", "time_of_day", "found_alive", "known_predated")
+           "date", "exp_stage", "time_of_day", "found_alive", "known_predated",
+           "dist_outside_m", "nRxUsed")
 )
 
-# Center projection on geometric median -------------------------------------
+# Centre the projection on the geometric median ----------------------------
 projection(muddyfoot_tels) <- ctmm::median(muddyfoot_tels)
 
-#==============================================================================
-# 4. INCORPORATE LOCATION ERROR MODEL
-#==============================================================================
-
-# Fit error parameters using reference tag ----------------------------------
-muddyfoot_UERE <- uere.fit(muddyfoot_tels$FReference)
+# Fit UERE on the reference tag ---------------------------------------------
+# Class-specific UERE: one estimate per error class
+muddyfoot_UERE <- uere.fit(muddyfoot_tels[[reference_id]])
 print(summary(muddyfoot_UERE))
-# low       est      high
-# all 0.5133307 0.5167092 0.5200873
+#show how uere changes
 
-# Apply error model to all telemetry objects -------------------------------
+# Pooled UERE (single class), fitted to the same reference positions. Printed
+# for comparison and saved for scripts that do not yet read error classes.
+ref_pooled_mb <- muddyfoot_movebank[
+  muddyfoot_movebank$individual.local.identifier == reference_id,
+  c("timestamp", "location.long", "location.lat", "GPS.HDOP",
+    "individual.local.identifier")]
+ref_pooled_tel <- as.telemetry(ref_pooled_mb, timezone = "Europe/Stockholm",
+                               projection = projection(muddyfoot_tels[[reference_id]]))
+muddyfoot_UERE_pooled <- uere.fit(ref_pooled_tel)
+
+message("\n=== Error model comparison (reference tag) ===")
+print(summary(list(classes = muddyfoot_UERE, pooled = muddyfoot_UERE_pooled)))
+
+# Every class that occurs in the fish data must have a reference estimate
+fish_classes <- unique(muddyfoot_sub[individual_ID != reference_id, error_class])
+missing_classes <- setdiff(fish_classes, rownames(muddyfoot_UERE$UERE))
+if (length(missing_classes) > 0) {
+  stop("No reference-tag UERE for error class(es): ",
+       paste(missing_classes, collapse = ", "))
+}
+
+# Apply the error model, then drop the reference tag -----------------------
 uere(muddyfoot_tels) <- muddyfoot_UERE
+muddyfoot_tels <- muddyfoot_tels[names(muddyfoot_tels) != reference_id]
 
-# Remove reference tag from analysis ---------------------------------------
-# Note: Adjust the index range based on actual number of individuals
-n_individuals <- length(muddyfoot_tels) - 1
-muddyfoot_tels <- muddyfoot_tels[1:n_individuals]
-message("Removed reference tag. Remaining individuals: ", length(muddyfoot_tels))
+# Check: each position's error variance uses the UERE of its own class.
+# (ctmm does not stop if class names do not match; it silently assigns a
+# wrong error, so this check matters.)
+uere_by_class <- muddyfoot_UERE$UERE[, "horizontal"]
+stopifnot("Error variance does not match the class UERE" =
+  all(vapply(muddyfoot_tels, function(tel) {
+    expected_var <- (uere_by_class[as.character(tel$class)] * tel$HDOP)^2 / 2
+    isTRUE(all.equal(unname(tel$VAR.xy), unname(expected_var)))
+  }, logical(1))))
 
-# Save UERE model -----------------------------------------------------------
-saveRDS(muddyfoot_UERE, paste0(telem_path, "muddyfoot_UERE.rds"))
+# Save UERE models ------------------------------------------------------------
+# muddyfoot_UERE_classes.rds: use only with telemetry that carries the same
+#   classes (03_sub column `error_class`, passed to as.telemetry() as
+#   "GPS.fix.type"). Assigning it to telemetry without a class column does
+#   NOT fail: ctmm silently gives a wrong error.
+saveRDS(muddyfoot_UERE, paste0(telem_path, "muddyfoot_UERE_classes.rds"))
+saveRDS(muddyfoot_UERE_pooled, paste0(telem_path, "muddyfoot_UERE.rds"))
 
-#==============================================================================
-# 5. REMOVE SPEED-BASED OUTLIERS BY SPECIES
-#==============================================================================
-# Maximum sustained swimming speeds (Ucrit in m/s) from literature
-# Reference: "Key factors explaining critical swimming speed in freshwater fish:
-# A review and statistical analysis using Iberian species"
-
-speed_thresholds <- list(
-  Pike = 0.823,
-  Perch = 0.977,
-  Roach = 0.841
+uere_ci <- summary(muddyfoot_UERE)
+uere_class_table <- data.frame(
+  error_class = rownames(muddyfoot_UERE$UERE),
+  uere_low  = uere_ci[, "low",  "horizontal"],
+  uere_est  = uere_ci[, "est",  "horizontal"],
+  uere_high = uere_ci[, "high", "horizontal"],
+  ref_dof   = muddyfoot_UERE$DOF[, "horizontal"],
+  n_fish_positions = as.integer(table(factor(
+    muddyfoot_sub[individual_ID != reference_id, error_class],
+    levels = rownames(muddyfoot_UERE$UERE))))
 )
+print(uere_class_table)
+fwrite(uere_class_table, paste0(telem_path, "muddyfoot_UERE_classes.csv"))
 
-# Organize telemetry objects by species ------------------------------------
-# First, verify species distribution and sort by individual ID
-species_order <- muddyfoot_movebank %>%
-  select(species, individual.local.identifier) %>%
-  distinct() %>%
-  arrange(individual.local.identifier)
-
-message("\n=== Species Distribution (Before Filtering) ===")
-print(table(species_order$species, useNA = "ifany"))
-
-# Filter out reference tag and any individuals with NA species
-species_order_filtered <- species_order %>%
-  filter(!is.na(species))
-
-message("\n=== Species Distribution (After Filtering) ===")
-print(table(species_order_filtered$species))
-
-# Add index column to match telemetry list order
-species_order_filtered$telem_index <- 1:nrow(species_order_filtered)
-
-# Display the mapping table for verification
-message("\n=== Individual ID to Species Mapping (Filtered) ===")
-print(species_order_filtered)
-
-# Automatically extract indices for each species
-pike_indices <- species_order_filtered$telem_index[species_order_filtered$species == "Northern Pike"]
-perch_indices <- species_order_filtered$telem_index[species_order_filtered$species == "Perch"]
-roach_indices <- species_order_filtered$telem_index[species_order_filtered$species == "Roach"]
-
-# Extract telemetry objects by species
-pike_muddyfoot_tel <- muddyfoot_tels[pike_indices]
-perch_muddyfoot_tel <- muddyfoot_tels[perch_indices]
-roach_muddyfoot_tel <- muddyfoot_tels[roach_indices]
-
-message("\n=== Species Telemetry Objects Created ===")
-message("Pike: ", length(pike_muddyfoot_tel), " individuals (indices: ", 
-        paste(pike_indices, collapse = ", "), ")")
-message("Perch: ", length(perch_muddyfoot_tel), " individuals (indices: ", 
-        paste(perch_indices, collapse = ", "), ")")
-message("Roach: ", length(roach_muddyfoot_tel), " individuals (indices: ", 
-        paste(roach_indices, collapse = ", "), ")")
-
-# Verify totals match
-total_individuals <- length(pike_muddyfoot_tel) + length(perch_muddyfoot_tel) + length(roach_muddyfoot_tel)
-message("\nTotal individuals across all species: ", total_individuals)
-message("Expected total (excluding reference tag): ", length(muddyfoot_tels))
-
-if(total_individuals != length(muddyfoot_tels)) {
-  warning("Mismatch in total individuals! Check species assignment.")
-}
-
-# Function to remove speed outliers -----------------------------------------
-remove_speed_outliers <- function(telem_list, species_name, max_speed) {
-  
-  message("\n--- Processing ", species_name, " ---")
-  message("Max speed threshold: ", max_speed, " m/s")
-  
-  # Calculate speeds
-  out <- outlie(telem_list, plot = FALSE)
-  
-  # Count outliers
-  n_outliers <- sum(sapply(out, function(x) sum(x$speed > max_speed)))
-  message("Outliers detected: ", n_outliers)
-  
-  # Filter to retain only realistic speeds
-  which_lowSp <- lapply(out, function(x) x$speed <= max_speed)
-  filtered_telem <- Map(function(x, y) x[y, ], telem_list, which_lowSp)
-  
-  message("Filtering complete")
-  return(filtered_telem)
-}
-
-# Apply outlier removal to each species ------------------------------------
-pike_muddyfoot_tel <- remove_speed_outliers(
-  pike_muddyfoot_tel, "Pike", speed_thresholds$Pike
-) #outliers detected: 122566
-saveRDS(pike_muddyfoot_tel, paste0(telem_path, "pike_muddyfoot_tel_unthinned.rds"))
-
-perch_muddyfoot_tel <- remove_speed_outliers(
-  perch_muddyfoot_tel, "Perch", speed_thresholds$Perch
-) #outliers detected: 154699
-saveRDS(perch_muddyfoot_tel, paste0(telem_path, "perch_muddyfoot_tel_unthinned.rds"))
-
-roach_muddyfoot_tel <- remove_speed_outliers(
-  roach_muddyfoot_tel, "Roach", speed_thresholds$Roach
-) #outliers detected: 339565
-saveRDS(roach_muddyfoot_tel, paste0(telem_path, "roach_muddyfoot_tel_unthinned.rds"))
-
-#==============================================================================
-# 6. COMBINE FILTERED DATA FROM ALL SPECIES
-#==============================================================================
-
-# Function to extract and combine telemetry data ---------------------------
-extract_data <- function(list_data) {
-  data_combined <- do.call(rbind, lapply(names(list_data), function(id) {
-    df <- list_data[[id]]
-    df$individual_ID <- id
-    return(df)
-  }))
-  return(data_combined)
-}
-
-# Extract and label data by species ----------------------------------------
-pike_data <- extract_data(pike_muddyfoot_tel)
-perch_data <- extract_data(perch_muddyfoot_tel)
-roach_data <- extract_data(roach_muddyfoot_tel)
-
-# Combine into single dataframe --------------------------------------------
-muddyfoot_telem_data <- rbind(
-  cbind(pike_data, Species = 'Pike'),
-  cbind(perch_data, Species = 'Perch'),
-  cbind(roach_data, Species = 'Roach')
-)
-
-message("\n=== Data After Outlier Removal ===")
-message("Total detections: ", nrow(muddyfoot_telem_data)) #10459343
-message("Outliers removed: ", nrow(muddyfoot_sub_dt) - nrow(ref) - nrow(muddyfoot_telem_data)) #616830
-
-# Save outlier-filtered data ------------------------------------------------
-saveRDS(muddyfoot_telem_data, paste0(filtered_data_path, "02_muddyfoot_sub.rds"))
-
-# Clean up large objects ----------------------------------------------------
-rm(muddyfoot_movebank, muddyfoot_sub, muddyfoot_sub_dt, muddyfoot_tels,
-   roach_data, perch_data, pike_data,
-   roach_muddyfoot_tel, pike_muddyfoot_tel, perch_muddyfoot_tel,
-   subset_ids, ref)
+n_fish_01 <- sapply(muddyfoot_tels, nrow)
+rm(muddyfoot_movebank, ref_pooled_mb, ref_pooled_tel)
 gc()
 
 #==============================================================================
-# 7. TEMPORAL THINNING
+# 3. OUTLIER REMOVAL
 #==============================================================================
 
-muddyfoot_telem_data <- readRDS(paste0(filtered_data_path, "02_muddyfoot_sub.rds"))
+# 3a. Error-scaled shoreline filter  --------------------------
+# Script 01 records each position's distance outside the lake polygon
+# (dist_outside_m; 0 = inside) but removes nothing. A position outside the
+# shoreline is kept if that distance is consistent with its own location
+# error: dist_outside_m <= min(shore_z * sqrt(VAR.xy), shore_max_m).
+# shore_z = 1.96 keeps positions within the 95% error range of the shoreline;
+# shore_max_m stops positions with a very large HPE surviving far outside.
+# The reference tag is not filtered (the UERE fit above uses all of it).
+shoreline_filter <- function(tel, z = shore_z, max_m = shore_max_m) {
+  tolerance_m <- pmin(z * sqrt(tel$VAR.xy), max_m)
+  tel[tel$dist_outside_m <= tolerance_m, ]
+}
 
-# Convert to move2 object ---------------------------------------------------
-muddyfoot_mv <- mt_as_move2(
-  muddyfoot_telem_data,
-  coords = c("longitude", "latitude"),
-  crs = "WGS84",
-  time_column = "timestamp",
-  track_id_column = "individual_ID",
-  na.fail = FALSE
+muddyfoot_tels <- lapply(muddyfoot_tels, shoreline_filter)
+n_after_shore  <- sapply(muddyfoot_tels, nrow)
+
+message("\n=== Shoreline filter (z = ", shore_z, ", max ", shore_max_m, " m) ===")
+message("Positions removed: ", sum(n_fish_01 - n_after_shore), " of ", sum(n_fish_01),
+        " (", round(100 * sum(n_fish_01 - n_after_shore) / sum(n_fish_01), 2), "%)")
+
+# 3b. Speed filter ------------------------------------------------------------
+# outlie() estimates each position's speed allowing for location error
+# (ctmm default: each fast interval is assigned to one end only).
+# Positions faster than the fish's own cap (burst_speed_bl_s x total length)
+# are removed in one pass.
+tel_species <- vapply(muddyfoot_tels, function(tel) unique(tel$species), character(1))
+speed_cap_m_s <- vapply(muddyfoot_tels, function(tel) {
+  tl_cm <- unique(tel$total_length)
+  stopifnot("Each fish needs one total length" = length(tl_cm) == 1, !is.na(tl_cm))
+  burst_speed_bl_s * tl_cm / 100
+}, numeric(1))
+
+message("\n=== Speed caps (", burst_speed_bl_s, " body lengths/s; m/s) ===")
+print(tapply(speed_cap_m_s, tel_species, range))
+
+remove_speed_outliers <- function(tel, max_speed) {
+  out <- outlie(tel, plot = FALSE)
+  tel[out$speed <= max_speed, ]
+}
+
+muddyfoot_tels <- Map(remove_speed_outliers, muddyfoot_tels, speed_cap_m_s[names(muddyfoot_tels)])
+n_after_speed <- sapply(muddyfoot_tels, nrow)
+message("Speed filter removed: ", sum(n_after_shore - n_after_speed), " positions")
+
+#==============================================================================
+# 4. COMBINE AND SAVE OUTLIER-FILTERED DATA (02_sub)
+#==============================================================================
+
+species_label <- c("Northern Pike" = "Pike", "Perch" = "Perch", "Roach" = "Roach")
+species_order <- c("Northern Pike", "Perch", "Roach")
+ordered_ids <- unlist(lapply(species_order, function(sp) {
+  sort(names(tel_species)[tel_species == sp])
+}))
+
+muddyfoot_telem_data <- rbindlist(lapply(ordered_ids, function(id) {
+  d <- as.data.frame(muddyfoot_tels[[id]])
+  d$individual_ID <- id
+  d$Species <- species_label[[tel_species[[id]]]]
+  d
+}))
+rm(muddyfoot_tels)
+gc()
+
+# ctmm stores the location class as `class`; give it a descriptive name
+setnames(muddyfoot_telem_data, "class", "error_class")
+muddyfoot_telem_data[, error_class := as.character(error_class)]
+muddyfoot_telem_data[, err95_m := sqrt(VAR.xy * qchisq(0.95, df = 2))]
+
+stopifnot(
+  "Reference tag in output" = !reference_id %in% muddyfoot_telem_data$individual_ID,
+  "Fish lost during filtering" =
+    uniqueN(muddyfoot_telem_data$individual_ID) == nrow(expected),
+  "Missing error class" = !anyNA(muddyfoot_telem_data$error_class)
 )
 
-muddyfoot_mv <- muddyfoot_mv %>%
-  arrange(individual_ID, timestamp)
+message("\n=== Data after outlier removal ===")
+message("Positions: ", nrow(muddyfoot_telem_data),
+        " (shoreline removed ", sum(n_fish_01 - n_after_shore),
+        ", speed removed ", sum(n_after_shore - n_after_speed), ")")
 
-# Apply temporal thinning ---------------------------------------------------
-
-#15 seconds
-# thinning_interval <- "15 seconds"
-# message("\n=== Temporal Thinning ===")
-# message("Applying interval: ", thinning_interval)
-# 
-# muddyfoot_thin_15_data <- muddyfoot_mv %>%
-#   mt_filter_per_interval(unit = thinning_interval, criterion = "first")
-# 
-# message("Before thinning: ", nrow(muddyfoot_mv), " detections") #10459343 detections
-# message("After thinning: ", nrow(muddyfoot_thin_data), " detections") #4952567 detections
-# message("Reduction: ", round(100 * (1 - nrow(muddyfoot_thin_data) / nrow(muddyfoot_mv)), 1), "%") #Reduction: 52.6%
-
-#30 seconds
-thinning_interval <- "30 seconds"
-message("\n=== Temporal Thinning ===")
-message("Applying interval: ", thinning_interval)
-
-muddyfoot_thin_data <- muddyfoot_mv %>%
-  mt_filter_per_interval(unit = thinning_interval, criterion = "first")
-
-message("Before thinning: ", nrow(muddyfoot_mv), " detections") #10459343 detections
-message("After thinning: ", nrow(muddyfoot_thin_data), " detections") #2500625 detections
-message("Reduction: ", round(100 * (1 - nrow(muddyfoot_thin_data) / nrow(muddyfoot_mv)), 1), "%") #Reduction: 76.1%
-
-# Verify thinning intervals -------------------------------------------------
-muddyfoot_thin_track_sum <- muddyfoot_thin_data %>%
-  group_by(individual_ID) %>%
-  arrange(timestamp) %>%
-  mutate(dt = as.numeric(difftime(timestamp, lag(timestamp), units = "secs"))) %>%
-  summarise(
-    min_dt = min(dt, na.rm = TRUE),
-    median_dt = median(dt, na.rm = TRUE),
-    max_dt = max(dt, na.rm = TRUE)
-  )
-
-message("\n=== Temporal Resolution Summary ===")
-print(summary(muddyfoot_thin_track_sum[, c("min_dt", "median_dt", "max_dt")]))
-# min_dt         median_dt         max_dt                geometry 
-# Min.   :0.7998   Min.   :30.29   Min.   :  3700   MULTIPOINT   :65  
-# 1st Qu.:1.8003   1st Qu.:31.16   1st Qu.: 32061   epsg:4326    : 0  
-# Median :1.8007   Median :31.58   Median : 50413   +proj=long...: 0  
-# Mean   :1.7086   Mean   :32.03   Mean   :100902                     
-# 3rd Qu.:1.8009   3rd Qu.:32.51   3rd Qu.:120338                     
-# Max.   :1.8254   Max.   :37.55   Max.   :698753   
+setDF(muddyfoot_telem_data)
+saveRDS(muddyfoot_telem_data, paste0(filtered_data_path, "02_muddyfoot_sub.rds"))
+setDT(muddyfoot_telem_data)
 
 #==============================================================================
-# 8. IDENTIFY TEMPORAL GAPS IN TRACKING
+# 5. TEMPORAL THINNING (03_sub)
 #==============================================================================
+# Thinning is done to reduce ctmm computation time (2-s data are very slow to
+# fit). Within each 30-s clock interval, keep the MOST PRECISE position: the
+# one with the smallest 95% error radius (err95_m = class UERE x HPE, so it
+# accounts for both HPE and the location-error class).
+# Ties are broken by keeping the earliest position.
+# This is one position per interval, NOT a 30-s minimum spacing: consecutive
+# retained positions can be < 30 s apart.
 
-# Convert to data.table and calculate time gaps ----------------------------
-muddyfoot_thin_data <- as.data.table(muddyfoot_thin_data)
+muddyfoot_telem_data[, thin_bin := floor(as.numeric(timestamp) / thinning_interval_s)]
+setorder(muddyfoot_telem_data, individual_ID, thin_bin, err95_m, timestamp)
+muddyfoot_thin_data <- muddyfoot_telem_data[
+  !duplicated(muddyfoot_telem_data, by = c("individual_ID", "thin_bin"))]
+muddyfoot_thin_data[, thin_bin := NULL]
 setorder(muddyfoot_thin_data, individual_ID, timestamp)
+rm(muddyfoot_telem_data)
+gc()
 
-# Calculate time gaps between successive fixes (minutes)
-muddyfoot_thin_data[, dt_mins := as.numeric(
-  difftime(timestamp, data.table::shift(timestamp), units = "mins")
-), by = individual_ID]
+message("\n=== Temporal thinning (one position per ", thinning_interval_s, " s) ===")
+message("Before: ", sum(n_after_speed), "  After: ", nrow(muddyfoot_thin_data),
+        "  Reduction: ",
+        round(100 * (1 - nrow(muddyfoot_thin_data) / sum(n_after_speed)), 1), "%")
 
-# Store previous timestamp and date (start of gap)
-muddyfoot_thin_data[, `:=`(
-  prev_time = data.table::shift(timestamp),
-  prev_date = data.table::shift(date)
-), by = individual_ID]
-
-# Find maximum gap for each individual --------------------------------------
-max_gaps <- muddyfoot_thin_data[
-  !is.na(dt_mins),
-  .SD[which.max(dt_mins)],
-  by = individual_ID
-][, .(
-  individual_ID,
-  gap_start_time = prev_time,
-  gap_start_date = prev_date,
-  gap_end_time = timestamp,
-  gap_length_mins = dt_mins
-)]
-
-message("\n=== Largest Temporal Gaps by Individual ===")
-print(max_gaps[order(-gap_length_mins)])
-
-# Save temporal gaps to Excel -----------------------------------------------
-library(openxlsx)
-
-# Create formatted Excel workbook
-wb <- createWorkbook()
-addWorksheet(wb, "Temporal Gaps Summary")
-
-# Prepare data for export with formatted columns
-gaps_export <- max_gaps[order(-gap_length_mins)]
-gaps_export[, `:=`(
-  gap_start_time = format(gap_start_time, "%Y-%m-%d %H:%M:%S"),
-  gap_end_time = format(gap_end_time, "%Y-%m-%d %H:%M:%S"),
-  gap_length_hours = round(gap_length_mins / 60, 2),
-  gap_length_days = round(gap_length_mins / 1440, 2)
-)]
-
-# Reorder and rename columns for clarity
-gaps_export <- gaps_export[, .(
-  Individual_ID = individual_ID,
-  Gap_Start_Date = gap_start_date,
-  Gap_Start_Time = gap_start_time,
-  Gap_End_Time = gap_end_time,
-  Gap_Length_Minutes = round(gap_length_mins, 1),
-  Gap_Length_Hours = gap_length_hours,
-  Gap_Length_Days = gap_length_days
-)]
-
-# Write data to worksheet
-writeData(wb, "Temporal Gaps Summary", gaps_export, startRow = 1)
-
-# Format header row
-headerStyle <- createStyle(
-  fontSize = 12,
-  fontColour = "#FFFFFF",
-  halign = "center",
-  fgFill = "#4F81BD",
-  border = "TopBottomLeftRight",
-  borderColour = "#4F81BD",
-  textDecoration = "bold"
-)
-
-addStyle(wb, "Temporal Gaps Summary", headerStyle, rows = 1, cols = 1:7, gridExpand = TRUE)
-
-# Format data cells
-dataStyle <- createStyle(
-  halign = "left",
-  border = "TopBottomLeftRight",
-  borderColour = "#CCCCCC"
-)
-
-addStyle(wb, "Temporal Gaps Summary", dataStyle, 
-         rows = 2:(nrow(gaps_export) + 1), 
-         cols = 1:7, 
-         gridExpand = TRUE)
-
-# Format numeric columns
-numStyle <- createStyle(
-  halign = "right",
-  border = "TopBottomLeftRight",
-  borderColour = "#CCCCCC"
-)
-
-addStyle(wb, "Temporal Gaps Summary", numStyle,
-         rows = 2:(nrow(gaps_export) + 1),
-         cols = 5:7,
-         gridExpand = TRUE)
-
-# Highlight large gaps (> 24 hours)
-largeGapStyle <- createStyle(
-  fgFill = "#FFC7CE",
-  fontColour = "#9C0006"
-)
-
-large_gap_rows <- which(gaps_export$Gap_Length_Hours > 24) + 1
-if(length(large_gap_rows) > 0) {
-  addStyle(wb, "Temporal Gaps Summary", largeGapStyle,
-           rows = large_gap_rows,
-           cols = 1:7,
-           gridExpand = TRUE)
-}
-
-# Set column widths
-setColWidths(wb, "Temporal Gaps Summary", cols = 1:7, 
-             widths = c(15, 15, 20, 20, 18, 16, 15))
-
-# Freeze header row
-freezePane(wb, "Temporal Gaps Summary", firstRow = TRUE)
-
-# Save the workbook
-output_file <- paste0(filtered_data_path, "muddyfoot_temporal_gaps_summary.xlsx")
-saveWorkbook(wb, output_file, overwrite = TRUE)
-
-message("\nTemporal gaps summary saved to Excel: ", output_file)
-message("Rows with gaps > 24 hours are highlighted in red")
-
-# Extract coordinates from geometry -----------------------------------------
-coords_data <- st_coordinates(muddyfoot_thin_data$geometry)
-muddyfoot_thin_data$Long <- coords_data[, 1]
-muddyfoot_thin_data$Lat <- coords_data[, 2]
-
-#Remove unneeded columns
-muddyfoot_thin_data <- muddyfoot_thin_data %>% 
-  dplyr::select(-Species, -dt_mins, -prev_time, -prev_date)
+# Coordinates: WGS84 degrees as Long/Lat plus an sf point column (kept for
+# scripts that read coordinates from `geometry`)
+setnames(muddyfoot_thin_data, c("longitude", "latitude"), c("Long", "Lat"))
+set(muddyfoot_thin_data, j = "geometry",
+    value = st_geometry(st_as_sf(muddyfoot_thin_data[, .(Long, Lat)],
+                                 coords = c("Long", "Lat"), crs = 4326)))
+muddyfoot_thin_data[, Species := NULL]
+setcolorder(muddyfoot_thin_data, c(setdiff(names(muddyfoot_thin_data),
+                                           c("geometry", "Long", "Lat")),
+                                   "geometry", "Long", "Lat"))
 
 #==============================================================================
-# 9. VISUALIZE DAILY MOVEMENT TRAJECTORIES
+# 6. PER-FISH FILTER AND COVERAGE TABLES
 #==============================================================================
 
-# Function to plot daily trajectories for one individual -------------------
-plot_daily_traj_individual <- function(dat, lake_poly) {
-  
-  this_id <- unique(dat$individual_ID)
-  
-  ggplot() +
-    geom_sf(data = lake_poly, fill = "lightblue", color = "black", alpha = 0.3) +
-    geom_path(
-      data = dat,
-      aes(x = Long, y = Lat, group = date),
-      linewidth = 0.3
-    ) +
-    geom_point(
-      data = dat,
-      aes(x = Long, y = Lat),
-      size = 0.4
-    ) +
-    facet_wrap(~ date) +
-    coord_sf() +
-    theme_minimal() +
-    labs(
-      title = paste("Daily Movement Trajectories -", this_id),
-      x = "Longitude",
-      y = "Latitude"
-    )
-}
+muddyfoot_thin_data[, dt_s := as.numeric(timestamp - shift(timestamp), units = "secs"),
+                    by = individual_ID]
 
-# Generate plots for all individuals ----------------------------------------
-message("\n=== Generating Daily Trajectory Plots ===")
+coverage <- muddyfoot_thin_data[, {
+  gap <- !is.na(dt_s) & dt_s > gap_threshold_h * 3600
+  i_max <- which.max(dt_s)
+  .(species = species[1], treatment = treatment[1],
+    first_position = timestamp[1], last_position = timestamp[.N],
+    tracked_days = round(as.numeric(timestamp[.N] - timestamp[1], units = "days"), 2),
+    n_thinned = .N,
+    positions_per_hour = round(.N / as.numeric(timestamp[.N] - timestamp[1], units = "hours"), 1),
+    median_interval_s = round(median(dt_s, na.rm = TRUE), 1),
+    n_gaps_over_threshold = sum(gap),
+    total_gap_hours = round(sum(dt_s[gap]) / 3600, 1),
+    largest_gap_start = timestamp[i_max - 1],
+    largest_gap_end = timestamp[i_max],
+    largest_gap_hours = round(dt_s[i_max] / 3600, 2))
+}, by = individual_ID]
+muddyfoot_thin_data[, dt_s := NULL]
 
-traj_plots <- muddyfoot_thin_data %>%
-  group_by(individual_ID) %>%
-  group_split() %>%
-  set_names(map_chr(., ~ unique(.x$individual_ID))) %>%
-  map(~ plot_daily_traj_individual(.x, muddyfoot_polygon))
+message("\n=== Largest temporal gaps (hours) ===")
+print(head(coverage[order(-largest_gap_hours),
+                    .(individual_ID, species, treatment, largest_gap_start, largest_gap_hours)], 10))
+fwrite(coverage, paste0(filtered_data_path, "03_muddyfoot_coverage_gaps.csv"),
+       dateTimeAs = "write.csv")
 
-# Save plots to files -------------------------------------------------------
-walk(names(traj_plots), function(id) {
-  filename <- paste0(plot_output_path, id, "_daily_trajectory_plot.png")
-  
-  ggsave(
-    filename = filename,
-    plot = traj_plots[[id]],
-    width = 10,
-    height = 8,
-    dpi = 300
-  )
-  
-  message("Saved: ", filename)
-})
+n_thinned <- muddyfoot_thin_data[, .N, by = individual_ID]
+filter_summary <- data.table(
+  individual_ID = names(n_fish_01),
+  species = tel_species[names(n_fish_01)],
+  speed_cap_m_s = round(speed_cap_m_s[names(n_fish_01)], 3),
+  n_01 = n_fish_01,
+  removed_shoreline = n_fish_01 - n_after_shore[names(n_fish_01)],
+  removed_speed = n_after_shore[names(n_fish_01)] - n_after_speed[names(n_fish_01)],
+  n_02 = n_after_speed[names(n_fish_01)]
+)
+filter_summary <- merge(filter_summary, n_thinned[, .(individual_ID, n_03 = N)],
+                        by = "individual_ID")
+filter_summary <- merge(filter_summary, unique(observed[, .(individual_ID, Treatment)]),
+                        by = "individual_ID")
+filter_summary[, `:=`(pct_shoreline = round(100 * removed_shoreline / n_01, 2),
+                      pct_speed = round(100 * removed_speed / n_01, 2))]
+message("\n=== % positions removed: median by species x treatment ===")
+print(filter_summary[, .(n_fish = .N, pct_shoreline = median(pct_shoreline),
+                         pct_speed = median(pct_speed)), by = .(species, Treatment)])
+fwrite(filter_summary, paste0(filtered_data_path, "02_muddyfoot_filter_summary.csv"))
 
+#==============================================================================
+# 7. SAVE THINNED DATA (03_sub)
+#==============================================================================
 
-# Save final filtered dataset -----------------------------------------------
 saveRDS(muddyfoot_thin_data, paste0(filtered_data_path, "03_muddyfoot_sub.rds"))
 
-message("\n=== Data Processing Complete ===")
-message("Final dataset: ", nrow(muddyfoot_thin_data), " detections") 
-message("Number of individuals: ", n_distinct(muddyfoot_thin_data$individual_ID)) 
-message("Date range: ", min(muddyfoot_thin_data$Date), " to ", 
-        max(muddyfoot_thin_data$Date)) #Date range: 2022-09-25 to 2022-10-30
-message("Saved to: ", paste0(filtered_data_path, "03_muddyfoot_sub.rds"))
+message("\n=== 03_muddyfoot_sub.rds saved ===")
+message("Positions: ", nrow(muddyfoot_thin_data),
+        "  Fish: ", uniqueN(muddyfoot_thin_data$individual_ID),
+        "  Dates: ", min(muddyfoot_thin_data$date), " to ", max(muddyfoot_thin_data$date))
 
 #==============================================================================
-# SUMMARY OF OUTPUT FILES
+# 8. DAILY TRAJECTORY PLOTS (optional)
 #==============================================================================
-message("\n=== Output Files Generated ===")
-message("1. Lake boundary coordinates: ", paste0(lake_polygon_path, "muddyfoot_boundary_coordinates.csv"))
-message("2. Lake data summary: ", paste0(lake_polygon_path, "muddyfoot_lake_data.rds"))
-message("3. UERE model: ", paste0(save_telem_path, "muddyfoot/muddyfoot_UERE.rds"))
-message("4. Outlier-filtered data: ", paste0(filtered_data_path, "02_muddyfoot_sub.rds"))
-message("5. Final thinned data: ", paste0(filtered_data_path, "03_muddyfoot_sub.rds"))
-message("6. Daily trajectory plots: ", plot_output_path)
+
+if (make_daily_plots) {
+  muddyfoot_polygon <- st_read(paste0(polygon_path, "muddyfoot_polygon.gpkg"), quiet = TRUE)
+  dir.create(plot_output_path, recursive = TRUE, showWarnings = FALSE)
+
+  for (id in unique(muddyfoot_thin_data$individual_ID)) {
+    dat <- muddyfoot_thin_data[individual_ID == id, .(Long, Lat, date)]
+    p <- ggplot() +
+      geom_sf(data = muddyfoot_polygon, fill = "lightblue", color = "black", alpha = 0.3) +
+      geom_path(data = dat, aes(x = Long, y = Lat, group = date), linewidth = 0.3) +
+      geom_point(data = dat, aes(x = Long, y = Lat), size = 0.4) +
+      facet_wrap(~ date) +
+      coord_sf() +
+      theme_minimal() +
+      labs(title = paste("Daily Movement Trajectories -", id),
+           x = "Longitude", y = "Latitude")
+    ggsave(paste0(plot_output_path, id, "_daily_trajectory_plot.png"),
+           plot = p, width = 10, height = 8, dpi = 300)
+  }
+  message("Daily trajectory plots saved to ", plot_output_path)
+}
+
+#==============================================================================
+# 9. SESSION INFO
+#==============================================================================
+
+dir.create(log_path, recursive = TRUE, showWarnings = FALSE)
+writeLines(capture.output(sessionInfo()),
+           paste0(log_path, "02_muddyfoot_sessionInfo.txt"))
+message("\n=== Script 02 complete ===")

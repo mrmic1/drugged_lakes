@@ -1,0 +1,2 @@
+lake,individual_ID,species,treatment,removed_in,reason
+Muddyfoot,F59707,Roach,Control,01_muddyfoot_data_cleaning.R,"Tag detected and moving normally until 25 Sep 2022 21:08 CEST, then never detected again; not recovered at drain-down. Fate unknown (tag failure or fish left the lake more likely than a death visible in the telemetry). Removed because it has only about one day of tracking after pike introduction."
