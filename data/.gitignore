@@ -3,3 +3,5 @@ raw_tracking_data
 lake_coords/muddyfoot
 telem_obj/
 tracks_filtered/
+# 03 full-track ctmm fits (local only; audit A03-01)
+ctmm_fits/*/03_full_tracks/
