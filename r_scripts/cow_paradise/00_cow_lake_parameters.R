@@ -1,0 +1,71 @@
+#==============================================================================
+# Lake Cow Paradise - Lake outline: boundary points, area and centre
+#==============================================================================
+# Reads the hand-drawn lake outline and saves its boundary points, area,
+# centre and extent for use by other scripts. Area and centre are calculated
+# in metres (UTM zone 34N).
+#==============================================================================
+
+library(sf)
+
+# Paths and constants ---------------------------------------------------------
+polygon_file     <- "./data/lake_params/polygons/cow_polygon.gpkg"
+lake_params_path <- "./data/lake_params/"
+utm_crs          <- 32634  # UTM zone 34N (metres)
+
+# Note: to create or update the lake polygon (hand-digitised with mapedit):
+# library(mapedit); library(mapview)
+# cow_map <- mapedit::drawFeatures(map = mapview::mapView())
+# st_write(cow_map, dsn = polygon_file, driver = "GPKG", delete_layer = TRUE)
+
+#==============================================================================
+# 1. LOAD POLYGON
+#==============================================================================
+cow_polygon <- st_read(polygon_file, quiet = TRUE)
+stopifnot(nrow(cow_polygon) == 1, st_crs(cow_polygon) == st_crs(4326))
+polygon_utm <- st_transform(cow_polygon, utm_crs)
+
+#==============================================================================
+# 2. BOUNDARY COORDINATES (longitude/latitude)
+#==============================================================================
+coords <- st_coordinates(cow_polygon)
+lake_boundary_coords <- data.frame(longitude = coords[, "X"],
+                                   latitude  = coords[, "Y"])
+
+# Remove the duplicate closing point
+if (nrow(lake_boundary_coords) > 1 &&
+    all(lake_boundary_coords[1, ] == lake_boundary_coords[nrow(lake_boundary_coords), ])) {
+  lake_boundary_coords <- lake_boundary_coords[-nrow(lake_boundary_coords), ]
+}
+message("Number of boundary points: ", nrow(lake_boundary_coords))
+
+#==============================================================================
+# 3. LAKE GEOMETRY (computed in metres)
+#==============================================================================
+area_m2 <- as.numeric(st_area(polygon_utm))
+area_hectares <- area_m2 / 10000
+centroid_lonlat <- st_coordinates(st_transform(st_centroid(st_geometry(polygon_utm)), 4326))
+bbox <- st_bbox(cow_polygon)
+
+message("Lake area: ", round(area_m2, 1), " m2 (", round(area_hectares, 4), " ha)")
+message("Centroid: Lon ", round(centroid_lonlat[1], 6), ", Lat ", round(centroid_lonlat[2], 6))
+
+#==============================================================================
+# 4. SAVE
+#==============================================================================
+write.csv(lake_boundary_coords,
+          paste0(lake_params_path, "cow_paradise_boundary_coordinates.csv"),
+          row.names = FALSE)
+
+cow_paradise_lake_data <- list(
+  boundary_coords = lake_boundary_coords,
+  centroid = c(longitude = unname(centroid_lonlat[1, "X"]),
+               latitude  = unname(centroid_lonlat[1, "Y"])),
+  area_hectares = area_hectares,
+  area_m2 = area_m2,
+  area_crs = "EPSG:32634 (UTM 34N)",
+  bbox = as.list(bbox),
+  num_points = nrow(lake_boundary_coords)
+)
+saveRDS(cow_paradise_lake_data, paste0(lake_params_path, "cow_paradise_coord_data.rds"))
+message("Saved lake parameters to ", lake_params_path)

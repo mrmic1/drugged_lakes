@@ -1,41 +1,22 @@
 #==============================================================================
-# Lake Muddyfoot - ctmm movement models on full tracks
+# Lake Muddyfoot - Movement models (ctmm) for each fish, full tracks
 #==============================================================================
-# Author: Marcus Michelangeli
+# What this script does:
+#   1. Loads the thinned positions from script 02, checks fish IDs, species
+#      and treatment, and converts them to ctmm tracking objects with the
+#      positioning error estimated in script 02.
+#   2. Saves the tracking objects for each species.
+#   3. Fits a movement model to each fish (several fish at once, in
+#      parallel). Each fish is saved as soon as it is done, so if the run
+#      stops, rerunning the script skips the fish already fitted.
+#   4. Combines the fits by species and writes a table of the chosen models.
+#   5. Optional: diagnostic plots.
 #
-# Steps:
-#   1. Load 03_muddyfoot_sub.rds; check fish IDs, species and treatment;
-#      build ctmm telemetry objects; set one projection; assign the
-#      class-specific location error (fixed at the reference-tag calibration)
-#   2. Save the telemetry objects by species (*_tel_thinned.rds)
-#   3. Fit a movement model to each fish: ctmm.guess() then ctmm.select()
-#      (AICc, ML), in parallel, one fish per worker. Each fish is saved as
-#      soon as it is fitted; fish already fitted are skipped on a rerun
-#   4. Combine the per-fish fits by species and write a per-fish model table
-#   5. Optional: diagnostic plots (PDF)
-#   6. Session info
+# These models use each fish's full track, including any positions after it
+# died or was eaten; they are used by script 05 to detect encounters and
+# predation. Script 06 refits the models after those positions are removed.
 #
-# These fits use the FULL tracks (before mortality / predation filtering) and
-# are used by 05 for encounter and predation detection. Script 06 refits the
-# models after removing post-mortality and post-predation positions.
-#
-# Inputs:
-#   - ./data/tracks_filtered/muddyfoot/03_muddyfoot_sub.rds   (script 02)
-#   - ./data/telem_obj/muddyfoot/muddyfoot_UERE_classes.rds  (script 02)
-#   - ./data/fish_biometrics/biometric_data.csv              (ID / treatment check)
-#   - ./data/fish_biometrics/muddyfoot_exclusions.csv        (ID / treatment check)
-#
-# Outputs:
-#   - ./data/telem_obj/muddyfoot/{pike,perch,roach}_muddyfoot_tel_thinned.rds
-#   - ./data/ctmm_fits/muddyfoot_<species>_fits/03_full_tracks/
-#       <ID>_ctmm_selection.rds, <ID>_ctmm_best_fit.rds,
-#       muddyfoot_<species>_best_models.rds, muddyfoot_<species>_all_selections.rds
-#   - ./outputs/muddyfoot/03_muddyfoot_ctmm_model_summary.csv
-#   - ./outputs/muddyfoot/logs/03_muddyfoot_fit_log.csv
-#   - ./outputs/muddyfoot/logs/03_muddyfoot_sessionInfo.txt
-#   - ./figures/muddyfoot/ctmm_fits_03/<species>_ctmm_fits.pdf  (optional)
-#
-# Run from the project root:  Rscript r_scripts/muddyfoot/03_muddyfoot_ctmm_models.R
+# Run from the project folder:  Rscript r_scripts/muddyfoot/03_muddyfoot_ctmm_models.R
 #==============================================================================
 
 library(data.table)
@@ -57,7 +38,7 @@ log_path           <- "./outputs/muddyfoot/logs/"
 figure_path        <- "./figures/muddyfoot/ctmm_fits_03/"
 
 # Full-track fits from this script are saved in their own sub-folder,
-# data/ctmm_fits/muddyfoot_<species>_fits/03_full_tracks/ (audit A03-01).
+# data/ctmm_fits/muddyfoot_<species>_fits/03_full_tracks/.
 # They are used by 05 (encounter / predation detection). Script 06 refits the
 # models after removing post-mortality and post-predation positions and saves
 # those refits in data/ctmm_fits/muddyfoot_<species>_fits/; they are used by
@@ -65,12 +46,8 @@ figure_path        <- "./figures/muddyfoot/ctmm_fits_03/"
 # from git (data/.gitignore).
 fits_subdir <- "03_full_tracks"
 
-# Parallel fitting (audit A03-07) ------------------------------------------
-# Number of fish fitted at the same time. The script uses the SMALLEST of:
-#   max_cores, half the machine's cores, and all cores minus reserve_cores.
-# It therefore never uses all cores, leaving the computer responsive.
-# Each worker holds one fish's data, so memory use scales with n_cores.
-max_cores     <- 6
+# Parallel fitting  ------------------------------------------
+max_cores     <- 12
 reserve_cores <- 2
 
 # Restart behaviour: TRUE = skip fish whose <ID>_ctmm_best_fit.rds already
@@ -93,8 +70,8 @@ muddyfoot_sub <- readRDS(paste0(filtered_data_path, "03_muddyfoot_sub.rds"))
 message("Loaded ", nrow(muddyfoot_sub), " positions for ",
         uniqueN(muddyfoot_sub$individual_ID), " fish")
 
-# Check fish IDs, species and treatment (audit A03-05) -----------------------
-# Expected fish: Lake A biometrics minus documented exclusions (as in 02)
+# Check fish IDs, species and treatment  -----------------------
+# Fish expected: all tagged fish in this lake, minus those removed in script 01
 biometrics <- fread(paste0(biometrics_path, "biometric_data.csv"))[Lake == "Muddyfoot"]
 biometrics[, individual_ID := paste0("F", sub(".*-", "", `Tag Number`))]
 exclusions <- fread(paste0(biometrics_path, "muddyfoot_exclusions.csv"))[lake == "Muddyfoot"]
@@ -139,7 +116,7 @@ muddyfoot_movebank <- with(
     "known_predated" = known_predated,
     "nRxUsed" = nRxUsed,            # receivers used in the position solution
     # Location-error class from script 02 (receivers used x 7-day period;
-    # audit A02-01 / A03-02). ctmm reads GPS.fix.type as the location class.
+    # ctmm reads GPS.fix.type as the location class.
     "GPS.fix.type" = error_class
   )
 )
@@ -163,10 +140,10 @@ muddyfoot_tels <- as.telemetry(
 rm(muddyfoot_movebank)
 gc()
 
-# Projection (audit A03-05) -------------------------------------------------
-# Set one projection for all fish, centred on the geometric median of all
-# positions (as in 02). All fish share it, and the fits inherit it, so pike and
-# prey positions and models are in the same coordinates for distances() in 05.
+# Map projection ------------------------------------------------------------
+# All fish use one flat map projection, centred on the middle of all
+# positions. The models inherit it, so pike and prey are in the same
+# coordinates when distances between them are calculated in script 05.
 projection(muddyfoot_tels) <- ctmm::median(muddyfoot_tels)
 stopifnot("Fish do not share one projection" =
             length(unique(vapply(muddyfoot_tels, projection, character(1)))) == 1)
@@ -177,13 +154,12 @@ tel_projection <- projection(muddyfoot_tels[[1]])
 message("Telemetry objects created for ", length(muddyfoot_tels), " fish")
 message("Projection: ", tel_projection)
 
-# Location error (audits A03-02, A03-03) -------------------------------------
-# Class-specific UERE fitted on the reference tag in script 02 (one estimate
-# per error class). Each position's error variance is
-# (UERE of its class x HDOP)^2 / 2.
-# Do NOT assign this file to telemetry without the GPS.fix.type (class)
-# column: ctmm does not stop, it silently gives a wrong error. The pooled
-# muddyfoot_UERE.rds is no longer used here.
+# Positioning error -----------------------------------------------------------
+# The positioning error (UERE) was estimated from the reference tag in script
+# 02, separately for each error group (receivers used x week). Each position
+# gets the error of its own group, scaled by its HPE.
+# This file only works with tracking data that has the error-group column;
+# applied to data without it, ctmm gives a wrong error without warning.
 muddyfoot_UERE <- readRDS(paste0(save_telem_path, "muddyfoot/muddyfoot_UERE_classes.rds"))
 print(summary(muddyfoot_UERE))
 
@@ -194,16 +170,14 @@ if (length(missing_classes) > 0) {
   stop("No reference-tag UERE for error class(es): ", paste(missing_classes, collapse = ", "))
 }
 
-# The class UEREs are assigned as fixed numbers (audit A03-03), not as the
-# uere.fit() object. With the object, ctmm treats the calibration only as prior
-# information and re-estimates every class error for each fish (12 extra
-# parameters per fish): very slow, and the fitted error can absorb fine-scale
-# movement and so differ between fish and treatments. Fixed values give every
-# fish the same, independently calibrated error model, consistent with the
-# script 02 filters. ctmm(error = TRUE) below still includes this error in
-# the models.
-# Assigned per fish, using only the classes that fish has (ctmm requires one
-# value per class present; fish tracked for less than 6 weeks lack some classes).
+# The errors are given to ctmm as fixed values measured on the reference tag.
+# Otherwise ctmm would re-estimate the error separately for every fish, which
+# is very slow and could mistake small real movements for error, so that the
+# error would differ between fish and treatments. With fixed values every
+# fish has the same error model. The models still account for this error
+# (ctmm(error = TRUE) below).
+# Each fish gets only the groups it has (fish tracked for less than 6 weeks
+# do not have every weekly group).
 uere_by_class <- muddyfoot_UERE$UERE[, "horizontal"]
 muddyfoot_tels <- lapply(muddyfoot_tels, function(tel) {
   uere(tel) <- uere_by_class[levels(tel$class)]
@@ -245,9 +219,10 @@ dir.create(log_path, recursive = TRUE, showWarnings = FALSE)
 # Fit one fish: initial guess (with location error), then model selection.
 # The selection list and the best model are saved immediately, so a stopped
 # run loses at most the fish being fitted.
-# ML rather than ctmm's default pHREML, for speed (audit A03-04). These
-# full-track fits are used only for distances() in 05; with thousands of
-# positions per fish the two methods give practically the same result.
+# Models are fitted by maximum likelihood (ML) rather than ctmm's default
+# (pHREML) because it is faster. With thousands of positions per fish the two
+# give practically the same result, and these models are only used to
+# calculate distances in script 05.
 fit_one_fish <- function(task) {
   start <- Sys.time()
   result <- tryCatch({
@@ -358,7 +333,7 @@ for (sp in names(species_file_names)) {
 }
 model_summary <- rbindlist(model_rows)
 
-# Checks (audit A03-05) -------------------------------------------------------
+# Checks ----------------------------------------------------------------------
 missing_fits <- setdiff(observed$individual_ID, model_summary$individual_ID)
 if (length(missing_fits) > 0) {
   warning("No ctmm fit for: ", paste(missing_fits, collapse = ", "),

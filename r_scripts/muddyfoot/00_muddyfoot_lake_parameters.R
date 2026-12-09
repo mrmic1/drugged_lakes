@@ -1,20 +1,9 @@
 #==============================================================================
-# Lake Muddyfoot - Lake outline parameters
+# Lake Muddyfoot - Lake outline: boundary points, area and centre
 #==============================================================================
-# Purpose: Extract the boundary coordinates and basic geometry (area, centroid,
-#          bounding box) of the Lake Muddyfoot outline for use in other scripts.
-#          Moved here from 01_muddyfoot_data_cleaning.R so that lake parameters
-#          are computed once, separately from the tracking data.
-#
-# Input:
-#   ./data/lake_params/polygons/muddyfoot_polygon.gpkg (hand-digitised, WGS84)
-# Output:
-#   ./data/lake_params/muddyfoot_boundary_coordinates.csv (longitude, latitude)
-#   ./data/lake_params/muddyfoot_coord_data.rds
-#
-# Area and centroid are computed in UTM zone 34N (metres). The previous version
-# computed the area on longitude/latitude (geodesic, 638.5 m2); the projected
-# area is 642.1 m2.
+# Reads the hand-drawn lake outline and saves its boundary points, area,
+# centre and extent for use by other scripts. Area and centre are calculated
+# in metres (UTM zone 34N).
 #==============================================================================
 
 library(sf)

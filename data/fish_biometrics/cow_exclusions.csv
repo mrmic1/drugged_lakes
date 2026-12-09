@@ -1,0 +1,3 @@
+lake,individual_ID,species,treatment,removed_in,reason
+Cow Paradise,F59819,Roach,Control,01_cow_data_cleaning.R,"Moved normally on 23-24 Sep 2022 (daily spread about 10 m), then stationary at one spot from 25 Sep until its last detection on 20 Oct (daily spread 0.1-0.3 m), before the pike were released on 26 Sep. Dead or tag expelled before the predation period; not recovered at drain-down."
+Cow Paradise,F59893,Northern Pike,Control,01_cow_data_cleaning.R,"Moved on its release day (26 Sep 2022), then almost no positions until 25-30 Oct, when it was stationary at one spot. Found dead at drain-down; recorded as having died at the start of the study."

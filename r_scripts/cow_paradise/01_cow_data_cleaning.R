@@ -1,25 +1,26 @@
-#=============================================================================-
-# Lake Cow Paradise Detection Data - Initial Cleaning and Preparation ####
-#=============================================================================-
-# Purpose: Clean and filter acoustic telemetry data from Lake cow_paradise
-# Author: Marcus Michelangeli
-#
-# Input files:
-#   - ./data/raw_tracking_data/cow_paradise_B/results/animal/all.csv
-#   - ./data/fish_biometrics/biometric_data.csv
-#   - ./data/raw_tracking_data/sunset_sunrise_data.csv
-#   - ./data/lake_coords/lake_cow_paradise_polygon.gpkg
-#
-# Output:
-#   - ./data/tracks_filtered/cow_paradise/01_cow_paradise_sub.rds
-#=============================================================================-
+#==============================================================================
+# Lake Cow Paradise - Cleaning and preparing the fish positions
+#==============================================================================
+# What this script does:
+#   1. Reads the raw fish positions from the acoustic positioning system and
+#      adds each fish's species, treatment and size. It checks that the raw
+#      file is the expected version, and that every fish has the right
+#      species and treatment.
+#   2. Keeps positions from the release of the pike (26 Sep 2022) until
+#      receiver St05 stopped working (20 Oct 2022; see section 3),
+#      and records how far each position lies outside the lake shoreline.
+#      Positions outside the shoreline are not removed here; this is done in
+#      script 02.
+#   3. Adds the experiment stage (early/late), day or night, and whether the
+#      fish was recovered when the lake was drained.
+#   4. Removes fish without usable tracks (listed with reasons in
+#      cow_exclusions.csv).
+#==============================================================================
 
 # Load required libraries ---------------------------------------------------
 library(data.table)
 library(tidyverse)
-library(move)
 library(move2)
-library(mapedit)
 library(sf)
 library(lubridate)  # Explicit loading for date/time functions
 
@@ -27,215 +28,306 @@ library(lubridate)  # Explicit loading for date/time functions
 Sys.setenv(TZ = 'Europe/Stockholm')
 
 # Define file paths ---------------------------------------------------------
-raw_tracking_data_path <- "./data/raw_tracking_data/"
+raw_animal_path         <- "./data/raw_tracking_data/cow_paradise_C/results/animal/"
 save_filtered_data_path <- "./data/tracks_filtered/cow_paradise/"
-biometrics_data_path <- "./data/fish_biometrics/"
+biometrics_data_path    <- "./data/fish_biometrics/"
+lake_params_path        <- "./data/lake_params/"
+
+# Constants -----------------------------------------------------------------
+reference_tag_fullid <- "H170-1802-65064"  # stationary reference tag (code used for UERE)
+reference_tag_id     <- 65064              # also transmits A180-1702-65064
+pike_release_date    <- as.Date("2022-09-26")  # date pike were released into the lake
+st05_failure_date    <- as.Date("2022-10-20")  # date receiver St05 stopped working
+utm_crs              <- 32634  # UTM zone 34N (metres); Cow Paradise is at ~20.06 E
 
 cat("\014")  # Clear console
 
-#=============================================================================-
-# 1. IMPORT AND INITIAL DATA PREPARATION ####
-#=============================================================================-
+#==============================================================================
+# 1. IMPORT AND INITIAL DATA PREPARATION
+#==============================================================================
 
-# Import raw detection data -------------------------------------------------
-cow_paradise <- fread(paste0(raw_tracking_data_path, "cow_paradise_C/results/animal/all.csv"))
-message("Imported ", nrow(cow_paradise), " raw detections") #10368804 raw detections
+# Check that all.csv is the expected version ---------------------------------
+# No fish IDs needed correcting in this lake. The checksum (MD5) below is
+# that of the all.csv file from the positioning software used for these
+# analyses; the script stops if the file has been changed or replaced.
+expected_md5 <- "53583c8640dd0ea775cc9c6edf74aac4"
+stopifnot("all.csv is not the expected version" =
+            unname(tools::md5sum(paste0(raw_animal_path, "all.csv"))) == expected_md5)
+
+# Import raw detection data (needed columns only) ---------------------------
+# nRxUsed (number of receivers used for each position) is kept for the
+# positioning-error groups in script 02.
+cow <- fread(
+  paste0(raw_animal_path, "all.csv"),
+  select = c("FullId", "Id", "Time", "X", "Y", "Z", "Depth", "Longitude",
+             "Latitude", "HPE", "RMSE", "nBasic", "nRxUsed", "RxUsed")
+)
+message("Imported ", nrow(cow), " raw detections")
 
 # Fix swapped latitude/longitude columns ------------------------------------
-cow_paradise <- cow_paradise %>%
-  rename(Lat = Longitude, 
+# In the Cow Paradise all.csv, the column headed "Longitude" holds latitude (~63.77) and
+# "Latitude" holds longitude (~20.06).
+cow <- cow %>%
+  rename(Lat = Longitude,
          Long = Latitude)
+stopifnot("Latitude/longitude columns are not swapped as expected" =
+            all(cow$Lat > 60) && all(cow$Long < 30))
 
 # Prepare timestamp columns -------------------------------------------------
 # Original timestamps are in UTC; convert to local time (Europe/Stockholm)
-cow_paradise <- cow_paradise %>%
+cow <- cow %>%
   rename(timestamp_utc = Time) %>%
   mutate(
     timestamp_cest = with_tz(timestamp_utc, tzone = "Europe/Stockholm"),
-    date_utc = as.Date(timestamp_utc),
     date_cest = as.Date(format(timestamp_cest, tz = "Europe/Stockholm"))
-  )
+  ) %>%
+  dplyr::select(-timestamp_utc)
 
-# Verify timezone conversions
-message("Non-aligned dates (UTC vs CEST): ",
-        sum(cow_paradise$date_utc != cow_paradise$date_cest)) #794986
-
-#=============================================================================-
-# 2. MERGE WITH BIOMETRIC DATA ####
-#=============================================================================-
+#==============================================================================
+# 2. MERGE WITH BIOMETRIC DATA AND CHECK IDENTITIES
+#==============================================================================
 
 # Import fish biometric data ------------------------------------------------
-biometrics <- fread(paste0(biometrics_data_path, "biometric_data.csv"))
+biometrics <- fread(paste0(biometrics_data_path, "biometric_data.csv")) %>%
+  mutate(individual_ID = as.numeric(sub(".*-.*-(\\d+)", "\\1", `Tag Number`))) %>%
+  dplyr::select(individual_ID, Lake, Species, Treatment, Weight, Total_length, Std_length)
 
-# Extract individual ID from tag number and prepare for merging
-biometrics <- biometrics %>%
-  mutate(individual_ID = as.numeric(sub(".*-.*-(\\d+)", "\\1", `Tag Number`)))
+cow_biometrics <- biometrics %>% filter(Lake == "Cow Paradise")
+
+# Check: every tag in all.csv is a fish from this lake or the reference tag,
+# and every tagged fish was detected
+raw_ids <- unique(cow$Id)
+stopifnot(
+  "all.csv contains tags that are not fish from this lake or the reference tag" =
+    all(raw_ids %in% c(cow_biometrics$individual_ID, reference_tag_id)),
+  "Some tagged fish have no detections" =
+    all(cow_biometrics$individual_ID %in% raw_ids),
+  "Duplicate tag numbers in biometric_data.csv" =
+    !anyDuplicated(biometrics$individual_ID)
+)
+
+# ID, species and treatment check -------------------------------------------
+# One row per tag code in all.csv: the species/treatment it receives from
+# biometric_data.csv, cross-checked against the post-experiment biometrics.
+post_check <- fread(paste0(biometrics_data_path, "biometric_post_exp_data.csv")) %>%
+  filter(Lake == "Cow Paradise") %>%
+  mutate(individual_ID = as.numeric(sub(".*-", "", Tag_Number))) %>%
+  dplyr::select(individual_ID, Species_post = Species, Treatment_post = Treatment)
+
+id_check <- as.data.table(cow)[, .(n_detections = .N,
+                                  first_detection = min(timestamp_cest),
+                                  last_detection  = max(timestamp_cest)),
+                              by = .(individual_ID = Id, FullId)] %>%
+  left_join(dplyr::select(biometrics, individual_ID, Lake, Species, Treatment),
+            by = "individual_ID") %>%
+  left_join(post_check, by = "individual_ID") %>%
+  mutate(
+    in_biometrics    = !is.na(Species),
+    species_agrees   = Species == Species_post,
+    treatment_agrees = Treatment == Treatment_post
+  ) %>%
+  arrange(Species, Treatment, individual_ID)
+
+print(id_check, nrows = Inf)
+
+# Tags needing attention: expect only the reference tag (both of its codes)
+id_problems <- id_check %>%
+  filter(!in_biometrics | Lake != "Cow Paradise" |
+           !species_agrees | !treatment_agrees)
+message("Tags needing attention: ", nrow(id_problems))
+print(id_problems)
+stopifnot("Unexpected tag in the ID check" =
+            all(id_problems$individual_ID == reference_tag_id))
 
 # Merge biometric data with detections --------------------------------------
-cow_paradise <- cow_paradise %>%
+cow <- cow %>%
   rename(individual_ID = Id) %>%
   left_join(biometrics, by = "individual_ID")
 
-# Label reference tag and filter for Lake cow_paradise individuals ------------
-cow_paradise <- cow_paradise %>%
-  mutate(individual_ID = if_else(FullId == 'H170-1802-65064',
+# Label reference tag and keep Cow Paradise individuals----------------------
+# The reference tag (ID 65064) transmits two codes. Only the H170 code is kept;
+# it is the one used to fit the location-error model (UERE) in script 02.
+n_before_lake_filter <- nrow(cow)
+cow <- cow %>%
+  mutate(individual_ID = if_else(FullId == reference_tag_fullid,
                                  'Reference',
                                  as.character(individual_ID))) %>%
-  filter(Lake == 'Cow Paradise' | individual_ID == 'Reference')
+  filter(Lake == 'Cow Paradise' | individual_ID == 'Reference') %>%
+  dplyr::select(-Lake)
 
-message("After lake filter: ", nrow(cow_paradise), " detections") #10364909 detections
+message("Rows dropped (second reference-tag code): ", n_before_lake_filter - nrow(cow))
+message("After lake filter: ", nrow(cow), " detections")
 
-#=============================================================================-
-# 3. TEMPORAL FILTERING AND DATA CLEANING ####
-#=============================================================================-
+# Check species x treatment allocation against the biometric file ----------
+# (expected for Cow Paradise: pike 3/3, perch 20/20, roach 10/10)
+id_table <- cow %>%
+  filter(individual_ID != "Reference") %>%
+  distinct(individual_ID, Species, Treatment)
+stopifnot("A fish has more than one species or treatment" =
+            !anyDuplicated(id_table$individual_ID))
+allocation_check <- full_join(
+  count(id_table, Species, Treatment, name = "n_in_data"),
+  count(cow_biometrics, Species, Treatment, name = "n_tagged"),
+  by = c("Species", "Treatment")
+)
+print(allocation_check)
+stopifnot("Species x treatment counts differ from biometric_data.csv" =
+            all(allocation_check$n_in_data == allocation_check$n_tagged))
 
-# Filter for post-introduction period (after pike introduction) -------------
-pike_intro_date <- as.Date("2022-09-27")
+#==============================================================================
+# 3. TEMPORAL FILTERING
+#==============================================================================
 
-cow_paradise <- cow_paradise %>%
-  filter(date_cest >= pike_intro_date) %>%
-  # Remove unnecessary columns to reduce memory footprint
-  dplyr::select(-c(ID, Notes, Transmitter, `Tag Number`, `PIT Number`, `Tag Type`,
-                   `Biologger Number`, Station, HPEm, TempData, DepthData, AccelData,
-                   RxDetected, nRxDetected, `Serial Number`, nRxUsed, RxUsed,
-                   timestamp_utc, date_utc, Date, Lake))
+# Filter for post-introduction period (from pike introduction) --------------
+# Pike were released on 26 Sep 2022. The analysis starts at the first pike
+# position, i.e. as soon as pike were in the lake.
+# Times are Europe/Stockholm (CEST).
+pike_intro_time <- cow %>%
+  filter(Species == "Northern Pike") %>%
+  summarise(first = min(timestamp_cest)) %>%
+  pull(first)
 
-message("After temporal filter: ", nrow(cow_paradise), " detections") #9431255 detections
+stopifnot("First pike detection is not on the recorded release date" =
+            as.Date(format(pike_intro_time, tz = "Europe/Stockholm")) == pike_release_date)
+message("Analysis start (first pike detection): ",
+        format(pike_intro_time, "%Y-%m-%d %H:%M:%S %Z", tz = "Europe/Stockholm"))
+
+# End of the analysis: when receiver St05 stopped working -------------------
+# Two of the five receivers stopped during the study: St01 on 3 Oct and St05
+# on 20 Oct. After St05 stopped, every position was calculated from the same
+# three receivers, and positions of the stationary reference tag were about
+# 10 m from its true location (compared with under about 1 m before), which is
+# too imprecise for this small lake (about 40 x 40 m). The analysis therefore
+# ends at the last position that used receiver St05.
+analysis_end <- max(cow$timestamp_cest[grepl("St05", cow$RxUsed)])
+
+stopifnot("Last St05 position is not on the recorded failure date" =
+            as.Date(format(analysis_end, tz = "Europe/Stockholm")) == st05_failure_date)
+message("Analysis end (last position using receiver St05): ",
+        format(analysis_end, "%Y-%m-%d %H:%M:%S %Z", tz = "Europe/Stockholm"))
+
+cow <- cow %>%
+  filter(timestamp_cest >= pike_intro_time,
+         timestamp_cest <= analysis_end) %>%
+  dplyr::select(-RxUsed)
+
+message("After temporal filter: ", nrow(cow), " detections")
 
 # Standardize individual IDs ------------------------------------------------
 # Add 'F' prefix to distinguish fish individuals from reference
-cow_paradise <- cow_paradise %>%
+cow <- cow %>%
   mutate(individual_ID = paste0("F", individual_ID))
 
-#=============================================================================-
-# 4. CONVERT TO MOVEMENT OBJECT AND SPATIAL FILTERING ####
-#=============================================================================-
+# Check: no duplicated detections or missing coordinates --------------------
+stopifnot(
+  "Duplicated individual/timestamp records" =
+    !anyDuplicated(cow[, c("individual_ID", "timestamp_cest")]),
+  "Missing coordinates" = !anyNA(cow$Long) && !anyNA(cow$Lat)
+)
+
+#==============================================================================
+# 4. CONVERT TO MOVEMENT OBJECT AND DISTANCE OUTSIDE THE LAKE
+#==============================================================================
 
 # Convert to move2 object for spatial analysis -----------------------------
-cow_paradise_mv <- mt_as_move2(
-  cow_paradise,
+cow_mv <- mt_as_move2(
+  cow,
   coords = c("Long", "Lat"),
   crs = "WGS84",
   time_column = "timestamp_cest",
-  track_id_column = "individual_ID",
-  na.fail = FALSE  # Allow missing coordinates
+  track_id_column = "individual_ID"
 )
+rm(cow); gc()
 
 # Sort chronologically by individual and timestamp --------------------------
-cow_paradise_mv <- cow_paradise_mv %>%
+cow_mv <- cow_mv %>%
   arrange(individual_ID, timestamp_cest)
 
 # Load lake boundary polygon ------------------------------------------------
-cow_paradise_polygon <- st_read("./data/lake_params/polygons/cow_polygon.gpkg")
+# Hand-digitised shoreline (mapedit), stored in WGS84.
+# See 00_cow_lake_parameters.R for how to update it.
+cow_polygon <- st_read(paste0(lake_params_path, "polygons/cow_polygon.gpkg"))
 
-# Optional: Visualize reference tag to verify spatial accuracy
-ref_tag <- filter_track_data(cow_paradise_mv, .track_id = "FReference")
-# Convert DMS (Degrees, Minutes, Seconds) coordinates to decimal degrees
-# Latitude: 63°46'19.17169"N
-ref_lat <- 63 + 46/60 + 19.17169/3600
+# Distance of each detection outside the lake boundary ----------------------
+# Positions near the shore can fall slightly outside the lake because of
+# positioning error. Removing all of them would remove only the errors that
+# happen to point outwards and pull near-shore tracks towards the middle of
+# the lake. Instead, we record how far each position lies outside the
+# shoreline (in metres); script 02 removes a position only if it is further
+# out than its own positioning error allows.
 
-# Longitude: 20°03'48.52317"E
-ref_lon <- 20 + 3/60 + 48.52317/3600
+polygon_utm <- st_transform(cow_polygon, utm_crs)
+points_utm  <- st_transform(st_geometry(cow_mv), utm_crs)
 
-# Create a point for the reference tag location
-ref_point <- st_sfc(st_point(c(ref_lon, ref_lat)), crs = 4326)
+# Inside test first (fast), then distances only for detections outside
+inside <- lengths(st_intersects(points_utm, polygon_utm)) > 0
+cow_mv$dist_outside_m <- 0
+cow_mv$dist_outside_m[!inside] <- as.numeric(
+  st_distance(points_utm[!inside], polygon_utm)
+)
 
-# If your polygon has a different CRS, transform the point to match
-ref_point <- st_transform(ref_point, st_crs(cow_paradise_polygon))
+cow_sub <- cow_mv
+rm(cow_mv, points_utm, inside); gc()
 
-# Get the first location from the reference tag track
-ref_tag_df <- as.data.frame(ref_tag)
-first_location <- ref_tag_df %>%
-  arrange(timestamp_cest) %>%  # Use the correct timestamp column name
-  slice(1) %>%
-  st_as_sf()  # It already has geometry column, so just convert to sf
-# Alternative if ref_tag is already an sf object:
-# first_location <- ref_tag[1, ]
+# Summary: share of detections outside the polygon by species ---------------
+message("Detections outside lake polygon: ", sum(cow_sub$dist_outside_m > 0),
+        " of ", nrow(cow_sub), " (",
+        round(100 * mean(cow_sub$dist_outside_m > 0), 2), "%)")
+print(
+  st_drop_geometry(cow_sub) %>%
+    group_by(Species, Treatment) %>%
+    summarise(n = n(),
+              pct_outside = round(100 * mean(dist_outside_m > 0), 2),
+              median_dist_outside_m = round(median(dist_outside_m[dist_outside_m > 0]), 2),
+              .groups = "drop")
+)
 
-# Create the map with all layers
-cow_paradise_map <- mapview::mapview(
-  cow_paradise_polygon, 
-  col.regions = "lightblue",
-  alpha.regions = 0.3,
-  layer.name = "Cow Paradise Polygon"
-) + 
-  mapview::mapview(
-    mt_track_lines(ref_tag)$geometry,
-    color = "yellow",
-    lwd = 2,
-    layer.name = "Reference Tag Track"
-  ) +
-  mapview::mapview(
-    ref_point,
-    col.regions = "blue",
-    cex = 3,
-    layer.name = "Reference Tag Location (Expected)"
-  ) +
-  mapview::mapview(
-    first_location,
-    col.regions = "red",
-    cex = 3,
-    layer.name = "First Stored Location"
-  )
-
-# Display the map
-cow_paradise_map
-
-# Note: To create or update the lake polygon, uncomment and run:
-# cow_paradise_map <- mapedit::drawFeatures(map = cow_paradise_map)
-# st_write(cow_paradise_map, dsn="data/lake_coords/lake_cow_paradise_polygon.gpkg",
-#          driver="GPKG", delete_layer = TRUE)
-
-
-# Filter detections within lake boundaries ---------------------------------
-cow_paradise_sub <- st_filter(cow_paradise_mv, cow_paradise_polygon)
-message("After spatial filter: ", nrow(cow_paradise_sub), " detections") #9089970 detections
-
-# Verify timezone preservation ----------------------------------------------
-message("Timezone check: ", tz(cow_paradise_sub$timestamp_cest))
+# Check timezone preservation -----------------------------------------------
+stopifnot(tz(cow_sub$timestamp_cest) == "Europe/Stockholm")
 
 # Extract coordinates back to standard columns ------------------------------
-coords <- st_coordinates(cow_paradise_sub$geometry)
-cow_paradise_sub$Long <- coords[, 1]
-cow_paradise_sub$Lat <- coords[, 2]
+coords <- st_coordinates(cow_sub$geometry)
+cow_sub$Long <- coords[, 1]
+cow_sub$Lat <- coords[, 2]
 
-#=============================================================================-
-# 5. CREATE TEMPORAL CLASSIFICATION VARIABLES ####
-#=============================================================================-
+#==============================================================================
+# 5. CREATE TEMPORAL CLASSIFICATION VARIABLES
+#==============================================================================
 
 # Classify experiment stage (Early vs Late) ---------------------------------
-# Split dataset into two equal temporal periods
-unique_dates <- unique(sort(cow_paradise_sub$date_cest))
+# Split dataset into two equal temporal periods (by number of dates)
+unique_dates <- unique(sort(cow_sub$date_cest))
 n_dates <- length(unique_dates)
 early_dates <- unique_dates[1:ceiling(n_dates/2)]
 
-message("\nTotal unique dates: ", n_dates) #35
-message("Early period dates: ", length(early_dates)) #18
+message("\nTotal unique dates: ", n_dates)
+message("Early period: ", min(early_dates), " to ", max(early_dates))
 
-cow_paradise_sub <- cow_paradise_sub %>%
+cow_sub <- cow_sub %>%
   mutate(Stage = if_else(date_cest %in% early_dates, 'Early', 'Late'))
 
-# Verify stage classification
 message("\nStage distribution:")
-print(table(cow_paradise_sub$Stage))
-#  Early    Late 
-# 6718978 2370992  
+print(table(cow_sub$Stage))
 
 # Classify time of day (Day vs Night) --------------------------------------
-# Import sunrise/sunset data
-sun_data <- fread(paste0("./data/lake_params/sunset_sunrise_data.csv"))
+# Sunrise and sunset are calculated (suncalc package) at the lake centre for
+# every date in the data, in local time.
+lake_centroid <- st_coordinates(st_transform(
+  st_centroid(st_geometry(polygon_utm)), 4326))
 
-sun_data <- sun_data %>%
-  dplyr::select(Sunrise_timestamp, Sunset_timestamp) %>%
-  rename(sunrise = Sunrise_timestamp, sunset = Sunset_timestamp) %>%
-  mutate(
-    sunrise = dmy_hm(sunrise, tz = "Europe/Stockholm"),
-    sunset = dmy_hm(sunset, tz = "Europe/Stockholm"),
-    date_cest = as.Date(sunset)
-  )
+sun_data <- suncalc::getSunlightTimes(
+  date = unique_dates,
+  lat  = lake_centroid[1, "Y"],
+  lon  = lake_centroid[1, "X"],
+  keep = c("sunrise", "sunset"),
+  tz   = "Europe/Stockholm"
+) %>%
+  dplyr::select(date_cest = date, sunrise, sunset)
+
+stopifnot("suncalc returned missing times" = !anyNA(sun_data))
 
 # Merge sun data and classify day/night -------------------------------------
-cow_paradise_sub <- cow_paradise_sub %>%
+cow_sub <- cow_sub %>%
   left_join(sun_data, by = "date_cest") %>%
   mutate(
     time_of_day = if_else(
@@ -244,104 +336,87 @@ cow_paradise_sub <- cow_paradise_sub %>%
       "Night"
     )
   )
-
-# Verify day/night classification
+stopifnot("Some dates have no sunrise/sunset times" = !anyNA(cow_sub$time_of_day))
 message("\nTime of day distribution:")
-print(table(cow_paradise_sub$time_of_day))
-# Day   Night 
-# 4388787 4699445 
+print(table(cow_sub$time_of_day))
 
-#=============================================================================-
-# 6. MERGE POST-EXPERIMENT SURVIVAL DATA ####
-#=============================================================================-
+#==============================================================================
+# 6. MERGE POST-EXPERIMENT SURVIVAL DATA
+#==============================================================================
 
 # Import post-experiment biometric data -------------------------------------
+# Found = 1: fish recovered alive when the lake was drained.
+# Found = 0: fish not found, or found dead.
 post_biometrics <- fread(paste0(biometrics_data_path, "biometric_post_exp_data.csv"))
 
 post_size_cols <- post_biometrics %>%
-  filter(Lake == 'cow_paradise') %>%
+  filter(Lake == 'Cow Paradise') %>%
   mutate(individual_ID = paste0("F", sub(".*-", "", Tag_Number))) %>%
   dplyr::select(individual_ID, Found, Known_predated) %>%
   rename(found_alive = Found,
          known_predated = Known_predated)
 
+stopifnot("Duplicate fish in biometric_post_exp_data.csv" =
+            !anyDuplicated(post_size_cols$individual_ID))
+
 # Merge survival information ------------------------------------------------
-cow_paradise_sub <- cow_paradise_sub %>%
+cow_sub <- cow_sub %>%
   left_join(post_size_cols, by = "individual_ID")
 
+stopifnot("Fish without post-experiment record" =
+            !anyNA(cow_sub$found_alive[cow_sub$individual_ID != "FReference"]))
 
-#=============================================================================-
-# 7. FILTER EARLY MORTALITY EVENTS ####
-#=============================================================================-
+#==============================================================================
+# 7. REMOVE INDIVIDUALS WITHOUT USABLE TRACKS
+#==============================================================================
+# Individuals removed at this stage, and the reasons, are listed in
+# cow_exclusions.csv (removed_in == this script). Currently:
+#   F59893 (pike, Control): moved only on its release day, then stopped;
+#   found dead, recorded as having died at the start of the study.
+#   F59819 (roach, Control): stationary from 25 Sep, before the pike were
+#   released (dead, or the tag was expelled).
+# Fish whose track ends later (e.g. perch F59873, last detected 30 Sep) are
+# kept; later scripts decide whether the track ending reflects predation.
 
-# Note: Update individual ID if there are known early mortality in cow_paradise
-# Remove individual that died on first day  -----------------
-# 1 pike died on the first day, 2 fish (1 perch and 1 roach) had very poor tracking so are being removed
-cow_paradise_sub <- cow_paradise_sub %>%
-  filter(!individual_ID %in% c("F59819", "F59873", "F59893"))
+exclusions <- fread(paste0(biometrics_data_path, "cow_exclusions.csv")) %>%
+  filter(removed_in == "01_cow_data_cleaning.R")
 
+stopifnot("Excluded IDs not found in data" =
+            all(exclusions$individual_ID %in% cow_sub$individual_ID))
 
-#=============================================================================-
-# 8. SAVE CLEANED DATASET ####
-#=============================================================================-
+cow_sub <- cow_sub %>%
+  filter(!individual_ID %in% exclusions$individual_ID)
+
+message("Removed: ", paste(exclusions$individual_ID, collapse = ", "))
+
+#==============================================================================
+# 8. FINAL CHECKS AND SAVE CLEANED DATASET
+#==============================================================================
+
+n_fish_expected <- nrow(cow_biometrics) - nrow(exclusions)
+n_fish_saved <- n_distinct(cow_sub$individual_ID[cow_sub$individual_ID != "FReference"])
+stopifnot("Unexpected number of fish" = n_fish_saved == n_fish_expected,
+          "Reference tag missing" = "FReference" %in% cow_sub$individual_ID)
+
+# Summary table: detections per species x treatment ------------------------
+print(
+  st_drop_geometry(cow_sub) %>%
+    filter(individual_ID != "FReference") %>%
+    group_by(Species, Treatment) %>%
+    summarise(n_fish = n_distinct(individual_ID), n_detections = n(), .groups = "drop")
+)
 
 # Save as RDS file ----------------------------------------------------------
 output_file <- paste0(save_filtered_data_path, "01_cow_sub.rds")
-saveRDS(cow_paradise_sub, file = output_file)
+saveRDS(cow_sub, file = output_file)
 
-message("Final dataset: ", nrow(cow_paradise_sub), " detections") #9012169 detections
-message("Number of individuals: ", n_distinct(cow_paradise_sub$individual_ID)) #64 individuals (including reference tag)
-message("Date range: ", min(cow_paradise_sub$date_cest), " to ",
-        max(cow_paradise_sub$date_cest)) #Date range: 2022-09-27 to 2022-10-31 
+message("Final dataset: ", nrow(cow_sub), " detections")
+message("Number of fish: ", n_fish_saved, " (plus reference tag)")
+message("Time range: ",
+        format(min(cow_sub$timestamp_cest), "%Y-%m-%d %H:%M %Z"), " to ",
+        format(max(cow_sub$timestamp_cest), "%Y-%m-%d %H:%M %Z"))
 message("Saved to: ", output_file)
 
-
-#=============================================================================-
-#9. EXTRACT TRUE LAKE BOUNDARY COORDINATES ####
-#=============================================================================-
-
-# Get coordinates from the polygon
-coords <- st_coordinates(cow_paradise_polygon)
-
-# Create a clean data frame with just longitude and latitude
-lake_boundary_coords <- data.frame(
-  longitude = coords[, "X"],
-  latitude = coords[, "Y"]
-)
-
-# Remove duplicate closing point if it exists
-if(nrow(lake_boundary_coords) > 1) {
-  if(all(lake_boundary_coords[1, ] == lake_boundary_coords[nrow(lake_boundary_coords), ])) {
-    lake_boundary_coords <- lake_boundary_coords[-nrow(lake_boundary_coords), ]
-  }
-}
-
-message("Number of boundary points: ", nrow(lake_boundary_coords))
-
-# Calculate lake properties
-area_m2 <- st_area(cow_paradise_polygon)
-area_hectares <- as.numeric(area_m2) / 10000
-centroid <- st_centroid(cow_paradise_polygon)
-centroid_coords <- st_coordinates(centroid)
-bbox <- st_bbox(cow_paradise_polygon)
-
-message("Lake area: ", round(area_hectares, 4), " hectares")
-message("Centroid: Lon ", round(centroid_coords[1], 6), 
-        ", Lat ", round(centroid_coords[2], 6))
-
-# Save boundary coordinates as CSV
-write.csv(lake_boundary_coords, "./data/lake_params/cow_paradise_boundary_coordinates.csv", 
-          row.names = FALSE)
-
-# Create summary object for use in other scripts
-cow_paradise_lake_data <- list(
-  boundary_coords = lake_boundary_coords,
-  centroid = c(longitude = centroid_coords[1], latitude = centroid_coords[2]),
-  area_hectares = as.numeric(area_hectares),
-  area_m2 = as.numeric(area_m2),
-  bbox = as.list(bbox),
-  num_points = nrow(lake_boundary_coords)
-)
-
-# Save as RDS for easy loading in other scripts
-saveRDS(cow_paradise_lake_data, "./data/lake_params/cow_paradise_coord_data.rds")
+# Session information ---------------------------------------------------------
+dir.create("./outputs/cow_paradise/logs", showWarnings = FALSE, recursive = TRUE)
+writeLines(capture.output(sessionInfo()), "./outputs/cow_paradise/logs/01_cow_sessionInfo.txt")

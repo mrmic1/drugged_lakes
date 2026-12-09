@@ -1,37 +1,18 @@
 #==============================================================================
-# Lake Muddyfoot Detection Data - Initial Cleaning and Preparation
+# Lake Muddyfoot - Cleaning and preparing the fish positions
 #==============================================================================
-# Purpose: Clean and prepare acoustic telemetry data from Lake Muddyfoot
-#
-# 1. Reads the raw Lake A positions (all.csv) and attaches each fish's species,
-#    treatment and size. all.csv already contains the six roach tag-ID
-#    corrections (VEMCO positioning error; see tag_id_corrections.csv and
-#    00_muddyfoot_correct_vps_ids.R); this script checks that it does.
-# 2. Keeps data from pike introduction (first pike detection, 24 Sep 2022)
-#    onwards and calculates each position's distance outside the lake outline
-#    (dist_outside_m; 0 = inside). No positions are removed here: the
-#    error-scaled shoreline filter is applied in script 02, after the
-#    location-error model (UERE) has been fitted.
-# 3. Adds three extra columns (early/late stage, day/night, recaptured at
-#    drain-down) and removes the individuals listed for this script in
-#    muddyfoot_exclusions.csv (currently roach F59707; see section 7).
-#
-# Input files:
-#   - ./data/raw_tracking_data/muddyfoot_A/results/animal/all.csv
-#   - ./data/raw_tracking_data/muddyfoot_A/results/animal/all_csv_correction_log.txt
-#   - ./data/fish_biometrics/biometric_data.csv
-#   - ./data/fish_biometrics/biometric_post_exp_data.csv
-#   - ./data/fish_biometrics/tag_id_corrections.csv
-#   - ./data/fish_biometrics/muddyfoot_exclusions.csv
-#   - ./data/lake_params/polygons/muddyfoot_polygon.gpkg
-#   (sunrise/sunset are calculated with suncalc; sunset_sunrise_data.csv is no
-#    longer used - see audit A01-18)
-#
-# Output:
-#   - ./data/tracks_filtered/muddyfoot/01_muddyfoot_sub.rds
-#
-# Lake outline parameters (area, centroid, boundary coordinates) are now
-# produced by 00_muddyfoot_lake_parameters.R.
+# What this script does:
+#   1. Reads the raw fish positions from the acoustic positioning system and
+#      adds each fish's species, treatment and size. The raw file has already
+#      been corrected for fish IDs that the positioning software mixed up;
+#      the script checks that the corrected file is used.
+#   2. Keeps positions from the release of the pike (24 Sep 2022) onwards,
+#      and records how far each position lies outside the lake shoreline.
+#      No positions are removed here; this is done in script 02.
+#   3. Adds the experiment stage (early/late), day or night, and whether the
+#      fish was recovered when the lake was drained.
+#   4. Removes fish without usable tracks (listed with reasons in
+#      muddyfoot_exclusions.csv).
 #==============================================================================
 
 # Load required libraries ---------------------------------------------------
@@ -52,7 +33,7 @@ lake_params_path        <- "./data/lake_params/"
 
 # Constants -----------------------------------------------------------------
 reference_tag_fullid <- "H170-1802-65066"  # stationary reference tag (code used for UERE)
-pike_release_date    <- as.Date("2022-09-24")  # pike released into Lake A (field notes)
+pike_release_date    <- as.Date("2022-09-24")  # date pike were released into the lake
 utm_crs              <- 32634  # UTM zone 34N (metres); Lake Muddyfoot is at ~20.05 E
 
 cat("\014")  # Clear console
@@ -62,12 +43,13 @@ cat("\014")  # Clear console
 #==============================================================================
 
 # Check that all.csv contains the tag-ID corrections -----------------------
-# 00_muddyfoot_correct_vps_ids.R records the MD5 of the corrected all.csv in
-# its log. Stop if all.csv differs (e.g. the uncorrected VEMCO export).
+# When all.csv was corrected, a checksum (MD5) of the corrected file was
+# saved in a log. Stop if all.csv does not match it (e.g. the uncorrected
+# file from the positioning software).
 id_corrections <- fread(paste0(biometrics_data_path, "tag_id_corrections.csv"))
 correction_log <- readLines(paste0(raw_animal_path, "all_csv_correction_log.txt"))
 corrected_md5  <- sub(".*MD5: ", "", grep("Corrected all.csv written", correction_log, value = TRUE))
-stopifnot("all.csv is not the corrected version (see 00_muddyfoot_correct_vps_ids.R)" =
+stopifnot("all.csv is not the version with the corrected fish IDs" =
             unname(tools::md5sum(paste0(raw_animal_path, "all.csv"))) == corrected_md5)
 message("all.csv contains the ", nrow(id_corrections), " roach tag-ID corrections")
 
@@ -107,13 +89,13 @@ biometrics <- fread(paste0(biometrics_data_path, "biometric_data.csv")) %>%
 
 muddyfoot_biometrics <- biometrics %>% filter(Lake == "Muddyfoot")
 
-# Check: every tag in all.csv is a Lake A fish or the reference tag, and every
-# tagged Lake A fish was detected
+# Check: every tag in all.csv is a fish from this lake or the reference tag,
+# and every tagged fish was detected
 raw_ids <- unique(muddyfoot$Id)
 stopifnot(
-  "all.csv contains tags that are not Lake A fish or the reference tag" =
+  "all.csv contains tags that are not fish from this lake or the reference tag" =
     all(raw_ids %in% c(muddyfoot_biometrics$individual_ID, 65066)),
-  "Some tagged Lake A fish have no detections" =
+  "Some tagged fish have no detections" =
     all(muddyfoot_biometrics$individual_ID %in% raw_ids),
   "Duplicate tag numbers in biometric_data.csv" =
     !anyDuplicated(biometrics$individual_ID)
@@ -158,8 +140,8 @@ stopifnot("Species x treatment counts differ from biometric_data.csv" =
 #==============================================================================
 
 # Filter for post-introduction period (from pike introduction) --------------
-# Pike were released into Lake A on 24 Sep 2022 (field notes). The analysis
-# starts at the first pike detection, i.e. as soon as pike were in the lake.
+# Pike were released on 24 Sep 2022. The analysis starts at the first pike
+# position, i.e. as soon as pike were in the lake.
 # Times are Europe/Stockholm (CEST).
 pike_intro_time <- muddyfoot %>%
   filter(Species == "Northern Pike") %>%
@@ -211,12 +193,12 @@ muddyfoot_mv <- muddyfoot_mv %>%
 muddyfoot_polygon <- st_read(paste0(lake_params_path, "polygons/muddyfoot_polygon.gpkg"))
 
 # Distance of each detection outside the lake boundary ----------------------
-# Previously, detections outside the polygon were removed here (st_filter).
-# A hard clip removes near-shore positions whose error happens to fall outside
-# the shoreline but keeps those whose error falls inside, which biases
-# near-shore tracks inward. Instead, we record how far each detection lies
-# outside the shoreline (in metres) and remove positions in script 02 only if
-# they lie further outside than their own location error allows.
+# Positions near the shore can fall slightly outside the lake because of
+# positioning error. Removing all of them would remove only the errors that
+# happen to point outwards and pull near-shore tracks towards the middle of
+# the lake. Instead, we record how far each position lies outside the
+# shoreline (in metres); script 02 removes a position only if it is further
+# out than its own positioning error allows.
 
 polygon_utm <- st_transform(muddyfoot_polygon, utm_crs)
 points_utm  <- st_transform(st_geometry(muddyfoot_mv), utm_crs)
@@ -275,10 +257,9 @@ print(table(muddyfoot_sub$Stage))
 
 
 # Classify time of day (Day vs Night) --------------------------------------
-# Sunrise/sunset calculated with suncalc at the lake centroid, for every date
-# in the data (Europe/Stockholm, so the 30 Oct 2022 clock change is handled).
-# Replaces sunset_sunrise_data.csv, which had no 24 Sep row and gave 30 Oct in
-# summer time (audit A01-18). Same package as 07_muddyfoot_encounter_rate_analysis.R.
+# Sunrise and sunset are calculated (suncalc package) at the lake centre for
+# every date in the data, in local time, so the 30 Oct 2022 clock change is
+# handled.
 lake_centroid <- st_coordinates(st_transform(
   st_centroid(st_geometry(polygon_utm)), 4326))
 

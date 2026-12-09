@@ -1,0 +1,2 @@
+lake,individual_ID,species,treatment,removed_in,reason
+BT,F59889,Northern Pike,Mix,01_BT_data_cleaning.R,"Moved normally on 25-26 Sep 2022 (release day and the day after), then stationary from 27 Sep to 15 Oct at one spot (daily 95% displacement 0.1-0.9 m) about 7 m from receiver 461861. Tag found outside the lake at drain-down (maybe predated by otter). Died or lost its tag within two days of release; removed because it has only about one day of tracking after pike introduction."
