@@ -70,7 +70,7 @@ fits_subdir <- "03_full_tracks"
 #   max_cores, half the machine's cores, and all cores minus reserve_cores.
 # It therefore never uses all cores, leaving the computer responsive.
 # Each worker holds one fish's data, so memory use scales with n_cores.
-max_cores     <- 6
+max_cores     <- 16
 reserve_cores <- 2
 
 # Restart behaviour: TRUE = skip fish whose <ID>_ctmm_best_fit.rds already
