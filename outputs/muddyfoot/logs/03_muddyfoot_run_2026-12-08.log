@@ -1,0 +1,125 @@
+Loaded 2570211 positions for 64 fish
+
+=== Fish by species x treatment (checked against biometrics) ===
+Key: <species>
+         species Control   Mix
+          <char>   <int> <int>
+1: Northern Pike       3     3
+2:         Perch      15    15
+3:         Roach      14    14
+           used  (Mb) gc trigger   (Mb)  max used   (Mb)
+Ncells  2497456 133.4   22471106 1200.1  17942753  958.3
+Vcells 43118339 329.0  133254526 1016.7 166566737 1270.9
+
+Converting to ctmm telemetry objects...
+Minimum sampling interval of 1.8 seconds in F59682
+Minimum sampling interval of 1.8 seconds in F59683
+Minimum sampling interval of 1.8 seconds in F59684
+Minimum sampling interval of 1.8 seconds in F59685
+Minimum sampling interval of 1.8 seconds in F59686
+Minimum sampling interval of 1.8 seconds in F59687
+Minimum sampling interval of 1.8 seconds in F59688
+Minimum sampling interval of 1.8 seconds in F59689
+Minimum sampling interval of 1.8 seconds in F59690
+Minimum sampling interval of 1.8 seconds in F59692
+Minimum sampling interval of 1.8 seconds in F59693
+Minimum sampling interval of 1.8 seconds in F59694
+Minimum sampling interval of 1.8 seconds in F59695
+Minimum sampling interval of 1.8 seconds in F59696
+Minimum sampling interval of 1.8 seconds in F59697
+Minimum sampling interval of 1.8 seconds in F59698
+Minimum sampling interval of 1.8 seconds in F59699
+Minimum sampling interval of 1.8 seconds in F59700
+Minimum sampling interval of 1.8 seconds in F59701
+Minimum sampling interval of 1.8 seconds in F59702
+Minimum sampling interval of 1.8 seconds in F59704
+Minimum sampling interval of 1.8 seconds in F59705
+Minimum sampling interval of 1.8 seconds in F59706
+Minimum sampling interval of 1.79 seconds in F59708
+Minimum sampling interval of 1.8 seconds in F59709
+Minimum sampling interval of 1.8 seconds in F59710
+Minimum sampling interval of 1.8 seconds in F59711
+Minimum sampling interval of 1.8 seconds in F59712
+Minimum sampling interval of 1.8 seconds in F59713
+Minimum sampling interval of 1.8 seconds in F59714
+Minimum sampling interval of 1.8 seconds in F59715
+Minimum sampling interval of 1.8 seconds in F59717
+Minimum sampling interval of 1.8 seconds in F59719
+Minimum sampling interval of 1.8 seconds in F59720
+Minimum sampling interval of 1.8 seconds in F59722
+Minimum sampling interval of 1.8 seconds in F59724
+Minimum sampling interval of 1.8 seconds in F59725
+Minimum sampling interval of 1.8 seconds in F59726
+Minimum sampling interval of 1.8 seconds in F59727
+Minimum sampling interval of 1.8 seconds in F59728
+Minimum sampling interval of 1.8 seconds in F59729
+Minimum sampling interval of 1.8 seconds in F59730
+Minimum sampling interval of 1.8 seconds in F59731
+Minimum sampling interval of 1.8 seconds in F59732
+Minimum sampling interval of 1.8 seconds in F59733
+Minimum sampling interval of 1.8 seconds in F59734
+Minimum sampling interval of 1.8 seconds in F59735
+Minimum sampling interval of 1.8 seconds in F59736
+Minimum sampling interval of 1.79 seconds in F59737
+Minimum sampling interval of 1.8 seconds in F59738
+Minimum sampling interval of 1.8 seconds in F59740
+Minimum sampling interval of 1.8 seconds in F59741
+Minimum sampling interval of 1.8 seconds in F59742
+Minimum sampling interval of 1.8 seconds in F59743
+Minimum sampling interval of 1.8 seconds in F59744
+Minimum sampling interval of 1.8 seconds in F59745
+Minimum sampling interval of 1.8 seconds in F59746
+Minimum sampling interval of 1.8 seconds in F59748
+Minimum sampling interval of 800 miliseconds in F59880
+Minimum sampling interval of 800 miliseconds in F59881
+Minimum sampling interval of 800 miliseconds in F59882
+Minimum sampling interval of 800 miliseconds in F59883
+Minimum sampling interval of 800 miliseconds in F59884
+Minimum sampling interval of 800 miliseconds in F59885
+           used  (Mb) gc trigger   (Mb)  max used   (Mb)
+Ncells  3734069 199.5   11505207  614.5  19535889 1043.4
+Vcells 54509031 415.9  159985431 1220.6 166566737 1270.9
+Telemetry objects created for 64 fish
+Projection: +proj=aeqd +lat_0=63.7711203285424 +lon_0=20.0483684544035 +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs
+, , horizontal
+
+              low       est      high
+rx3_p1  0.1938897 0.1983198 0.2027486
+rx3_p2  0.4259105 0.4418518 0.4577854
+rx3_p3  0.6161776 0.6312404 0.6462982
+rx3_p4  0.6782059 0.6936448 0.7090789
+rx3_p5  0.7902633 0.8068424 0.8234169
+rx3_p6  1.0085268 1.0593726 1.1101854
+rx4+_p1 0.3731805 0.3797134 0.3862448
+rx4+_p2 0.2141775 0.2183060 0.2224333
+rx4+_p3 0.2998841 0.3056190 0.3113523
+rx4+_p4 0.4236429 0.4319930 0.4403408
+rx4+_p5 0.6261518 0.6396694 0.6531831
+rx4+_p6 0.5744567 0.6023818 0.6302893
+
+Class UERE assigned and checked for 64 fish
+Northern Pike: 6 fish saved
+Perch: 30 fish saved
+Roach: 28 fish saved
+           used  (Mb) gc trigger   (Mb)  max used   (Mb)
+Ncells  3740865 199.8   11505207  614.5  19535889 1043.4
+Vcells 57220595 436.6  159985431 1220.6 166566737 1270.9
+
+=== Fitting 64 fish on 12 of 32 cores (2026-12-08 07:09) ===
+Fitted: 64 of 64 fish; total 288.8 worker-hours
+Northern Pike: 6 of 6 fish fitted
+Perch: 30 of 30 fish fitted
+Roach: 28 of 28 fish fitted
+
+=== Selected models (species x treatment) ===
+Key: <species, model>
+         species                 model Control   Mix
+          <char>                <char>   <int> <int>
+1: Northern Pike  OU anisotropic error       3     3
+2:         Perch  OU anisotropic error      14    13
+3:         Perch              OU error       1     0
+4:         Perch OUF anisotropic error       0     2
+5:         Roach  OU anisotropic error      12    14
+6:         Roach OUF anisotropic error       2     0
+
+=== Script 03 complete ===
