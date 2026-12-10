@@ -49,7 +49,7 @@ fits_subdir <- "03_full_tracks"
 # Parallel fitting  ------------------------------------------
 # The script never uses more than half of the computer's cores, whatever
 # max_cores is set to, so the computer stays usable during the run.
-max_cores     <- 12
+max_cores     <- 16
 reserve_cores <- 2
 
 # Restart behaviour: TRUE = skip fish whose <ID>_ctmm_best_fit.rds already
