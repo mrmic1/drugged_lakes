@@ -1,611 +1,359 @@
-#--------------------------------------------------------------------------#
-# Filter data to remove post-predation and mortality tracking - Muddyfoot  #
-#--------------------------------------------------------------------------#
+#==============================================================================
+# Lake Muddyfoot - Remove tracking after death or predation, and refit models
+#==============================================================================
+# What this script does:
+#   1. Reads each prey fish's cut time from script 04b: the time after which
+#      the fish was dead or eaten (predation, or another death with a known
+#      time). Positions from the cut time on are removed. Pike are never cut.
+#   2. Fish with less than min_hours_before_cut of tracking before their cut
+#      time cannot be modelled; they are left out and listed in the cut table.
+#   3. Writes the shortened tracks (05_muddyfoot_sub.rds, used by script 07)
+#      and the tracking objects for each species (used by 08-10).
+#   4. Movement models: a fish that lost no positions has exactly the same
+#      data as in script 03, so its 03 model is copied. Only the shortened
+#      fish are refitted (several at once, in parallel). Each is saved as soon
+#      as it is done, so rerunning the script skips fish already refitted.
+#   5. Combines the models by species and writes a table of the chosen models.
+#
+# The tracking objects are taken from script 03 and only shortened here, so
+# the positioning error and the map projection are the same as in 03-04b.
+#
+# Run from the project folder:
+#   Rscript r_scripts/muddyfoot/05_muddyfoot_filter_tracks_post_mortality.R
+#==============================================================================
 
-# SCRIPT DESCRIPTION
-# In this script we will:
-# 1. Remove data where individuals were tracked after being predated or had a mortality event
-# 2. Re-run ctmm model selection for all individuals witht the filtered dataset
-# 3. Use ctmm.select to find the best candidate movement model for each individual
-
-#----------------------------------------------------------------------------------------------#
-
-### LIBRARIES ###
-library(dplyr)
-library(ctmm)
 library(data.table)
-library(sf)
+library(ctmm)
 library(parallel)
-library(foreach)
-library(doParallel)
 
-# Set the time zone environment to 'Europe/Stockholm' for consistent timestamp manipulation
-Sys.setenv(TZ = 'Europe/Stockholm')
+Sys.setenv(TZ = "Europe/Stockholm")
+tz <- "Europe/Stockholm"
 
-### DIRECTORIES ###
+#==============================================================================
+# 0. PATHS AND SETTINGS
+#==============================================================================
+
 filtered_data_path <- "./data/tracks_filtered/muddyfoot/"
-save_telem_path <- "./data/telem_obj/"
-save_ctmm_path <- "./data/ctmm_fits/"
-enc_path <- "./data/encounters/muddyfoot/"
+telem_path         <- "./data/telem_obj/muddyfoot/"
+save_ctmm_path     <- "./data/ctmm_fits/"
+encounters_path    <- "./data/encounters/muddyfoot/"
+biometrics_path    <- "./data/fish_biometrics/"
+output_path        <- "./outputs/muddyfoot/"
+log_path           <- "./outputs/muddyfoot/logs/"
+figure_path        <- "./figures/muddyfoot/ctmm_fits_05/"
 
-#==============================================================================-
-# 1. FILTER OUT POST-PREDATION AND MORTALITY TRACKING LOCATIONS ####
-#==============================================================================-
+# Models from script 03 (full tracks) are in this sub-folder of each species'
+# fit folder; this script writes its models to the species folder itself,
+# data/ctmm_fits/muddyfoot_<species>_fits/, which scripts 08-10 read.
+fits_03_subdir <- "03_full_tracks"
 
-# Load data
-muddyfoot_telem_data <- readRDS(paste0(filtered_data_path, "04_muddyfoot_sub.rds"))
-mortality_preds <- readxl::read_excel("./data/encounters/suspected_mortality_updated.xlsx")
+# A fish needs at least this much tracking before its cut time to be kept
+min_hours_before_cut <- 24
 
-message("\nOriginal dataset: ", nrow(muddyfoot_telem_data), " rows")
+# Parallel fitting: never more than half of the computer's cores
+max_cores     <- 3
+reserve_cores <- 2
 
-# Prepare mortality data
-muddyfoot_pred_prey_cols <- mortality_preds %>%
-  filter(lake == 'muddyfoot') %>% 
-  filter(species == 'Roach' | species == 'Perch') %>%
-  dplyr::select(individual_ID, species, revised_suspected_mortality, revised_likely_death_date) %>% 
-  rename(death_date = revised_likely_death_date)
+# Restart behaviour: TRUE = skip a shortened fish already refitted for the
+# same cut time (resume a stopped run). A changed cut time is always refitted.
+skip_existing_fits <- TRUE
 
-# Ensure death_date is Date type
-muddyfoot_pred_prey_cols$death_date <- as.Date(muddyfoot_pred_prey_cols$death_date, origin = "1970-01-01")
+# Diagnostic plots of the refitted fish (track and model), one PDF per species
+make_fit_plots <- FALSE
 
-message("\nIndividuals with mortality events:")
-# Get species info from original data for summary
-mortality_summary <- muddyfoot_telem_data %>%
-  filter(individual_ID %in% muddyfoot_pred_prey_cols$individual_ID) %>%
-  distinct(individual_ID, species) %>%
-  left_join(muddyfoot_pred_prey_cols, by = "individual_ID")
+species_file_names <- c("Northern Pike" = "pike", "Perch" = "perch", "Roach" = "roach")
 
-print(table(mortality_summary$species, mortality_summary$revised_suspected_mortality))
+#==============================================================================
+# 1. LOAD DATA AND CHECK FISH
+#==============================================================================
 
-# Filter out data after the predation or mortality event
-muddyfoot_telem_data_2 <- muddyfoot_telem_data %>%
-  left_join(muddyfoot_pred_prey_cols %>% select(individual_ID, death_date), 
-            by = "individual_ID") %>%
-  filter(is.na(death_date) | date < death_date) %>%
-  select(-death_date)  # Remove the death_date column after filtering
+muddyfoot_sub <- readRDS(paste0(filtered_data_path, "03_muddyfoot_sub.rds"))
+setDT(muddyfoot_sub)
+message("Loaded ", nrow(muddyfoot_sub), " positions for ",
+        uniqueN(muddyfoot_sub$individual_ID), " fish (03_muddyfoot_sub.rds)")
 
-rows_removed <- nrow(muddyfoot_telem_data) - nrow(muddyfoot_telem_data_2)
-message("\nRows removed after filtering: ", format(rows_removed, big.mark = ","))
-message("Filtered dataset: ", nrow(muddyfoot_telem_data_2), " rows")
+# Fish expected: all tagged fish in this lake, minus those removed in script 01
+biometrics <- fread(paste0(biometrics_path, "biometric_data.csv"))[Lake == "Muddyfoot"]
+biometrics[, individual_ID := paste0("F", sub(".*-", "", `Tag Number`))]
+exclusions <- fread(paste0(biometrics_path, "muddyfoot_exclusions.csv"))[lake == "Muddyfoot"]
+expected <- biometrics[!individual_ID %in% exclusions$individual_ID,
+                       .(individual_ID, species = Species, treatment = Treatment)]
 
-# Save filtered data
-saveRDS(muddyfoot_telem_data_2, paste0(filtered_data_path, "05_muddyfoot_sub.rds"))
+observed <- unique(muddyfoot_sub[, .(individual_ID, species, treatment)])
+id_check <- merge(observed, expected, by = "individual_ID", all = TRUE,
+                  suffixes = c("_data", "_biometrics"))
+stopifnot(
+  "A fish has more than one species or treatment" = !anyDuplicated(observed$individual_ID),
+  "Fish IDs differ from biometrics minus exclusions" =
+    !anyNA(id_check$species_data) && !anyNA(id_check$species_biometrics),
+  "Species differs from biometrics" = all(id_check$species_data == id_check$species_biometrics),
+  "Treatment differs from biometrics" = all(id_check$treatment_data == id_check$treatment_biometrics),
+  "Species without a file name" = all(observed$species %in% names(species_file_names))
+)
 
-#==============================================================================-
-# 2. HELPER FUNCTIONS ####
-#==============================================================================-
+# Tracking objects and models from script 03 ----------------------------------
+tels_03 <- unlist(lapply(unname(species_file_names), function(sp) {
+  readRDS(paste0(telem_path, sp, "_muddyfoot_tel_thinned.rds"))
+}), recursive = FALSE)
+fit_dir_03 <- function(sp) file.path(save_ctmm_path, paste0("muddyfoot_", sp, "_fits"), fits_03_subdir)
+fit_dir_out <- function(sp) file.path(save_ctmm_path, paste0("muddyfoot_", sp, "_fits"))
+sp_file <- setNames(species_file_names[observed$species], observed$individual_ID)
 
-# Function to safely determine number of cores to use ----------------------
-get_safe_cores <- function(max_cores = NULL, reserve_cores = 2) {
-  available <- detectCores()
-  
-  if (is.null(max_cores)) {
-    # Use 60-70% of available cores, leaving some for system
-    safe_cores <- max(1, floor(available * 0.65))
-  } else {
-    safe_cores <- min(max_cores, available - reserve_cores)
+# The 03 objects must match 03_muddyfoot_sub.rds position for position
+n_sub <- muddyfoot_sub[, .N, by = individual_ID]
+stopifnot(
+  "Tracking objects from 03 differ in fish from 03_sub" = setequal(names(tels_03), observed$individual_ID),
+  "Tracking objects from 03 differ in positions from 03_sub; rerun script 03" =
+    all(vapply(n_sub$individual_ID, function(id) nrow(tels_03[[id]]), numeric(1)) == n_sub$N),
+  "Fish do not share one projection" =
+    length(unique(vapply(tels_03, projection, character(1)))) == 1,
+  "A fish has no model from script 03" =
+    all(file.exists(file.path(fit_dir_03(sp_file[observed$individual_ID]),
+                              paste0(observed$individual_ID, "_ctmm_best_fit.rds"))))
+)
+tel_projection <- projection(tels_03[[1]])
+
+# Positioning error by error group (from script 02, as in script 03)
+uere_by_class <- readRDS(paste0(telem_path, "muddyfoot_UERE_classes.rds"))$UERE[, "horizontal"]
+
+#==============================================================================
+# 2. CUT TIMES
+#==============================================================================
+# From script 04b: muddyfoot_fate_time_to_event.csv has one row per prey fish.
+# For fish with a timed event (predation or death), end_time is the cut time.
+# Times are written in Stockholm time, so they are read as text.
+
+fates <- fread(paste0(encounters_path, "muddyfoot_fate_time_to_event.csv"), colClasses = "character")
+stopifnot("Prey in the fate table differ from the tracked prey" =
+            setequal(fates$Prey_ID, observed[species != "Northern Pike", individual_ID]))
+fates[, cut_time := fifelse(event_timed == "TRUE", as.POSIXct(end_time, tz = tz), as.POSIXct(NA, tz = tz))]
+stopifnot("A timed event has no cut time" = !anyNA(fates[event_timed == "TRUE", cut_time]))
+
+cut_table <- muddyfoot_sub[, .(positions_03 = .N, first_position = min(timestamp),
+                               last_position = max(timestamp)),
+                           by = .(individual_ID, species, treatment)]
+cut_table <- merge(cut_table, fates[, .(individual_ID = Prey_ID, fate, event, cut_time)],
+                   by = "individual_ID", all.x = TRUE)
+cut_table[species == "Northern Pike", `:=`(fate = "predator (not cut)", event = "none")]
+cut_table[, positions_kept := vapply(seq_len(.N), function(i) {
+  if (is.na(cut_time[i])) positions_03[i]
+  else muddyfoot_sub[individual_ID == cut_table$individual_ID[i] & timestamp < cut_table$cut_time[i], .N]
+}, numeric(1))]
+cut_table[, hours_before_cut := fifelse(is.na(cut_time), NA_real_,
+                                        as.numeric(difftime(cut_time, first_position, units = "hours")))]
+cut_table[, status := fcase(
+  is.na(cut_time) | positions_kept == positions_03, "unchanged (03 model copied)",
+  hours_before_cut < min_hours_before_cut, "left out (too little tracking before cut)",
+  default = "shortened (refitted)")]
+setorder(cut_table, species, individual_ID)
+
+fwrite(cut_table, paste0(output_path, "05_muddyfoot_cut_table.csv"), dateTimeAs = "write.csv")
+message("\n=== Fish by status ===")
+print(cut_table[, .N, by = .(species, status)])
+message("\nShortened or left out:")
+print(cut_table[status != "unchanged (03 model copied)",
+                .(individual_ID, species, treatment, fate, cut = format(cut_time, "%d %b %H:%M"),
+                  hours_before_cut = round(hours_before_cut, 1), positions_03, positions_kept, status)])
+
+kept_ids    <- cut_table[status != "left out (too little tracking before cut)", individual_ID]
+refit_ids   <- cut_table[status == "shortened (refitted)", individual_ID]
+copied_ids  <- cut_table[status == "unchanged (03 model copied)", individual_ID]
+
+#==============================================================================
+# 3. SHORTENED TRACKS AND TRACKING OBJECTS
+#==============================================================================
+
+cut_lookup <- cut_table[, .(individual_ID, cut_time)]
+sub_05 <- merge(muddyfoot_sub, cut_lookup, by = "individual_ID")
+sub_05 <- sub_05[individual_ID %in% kept_ids & (is.na(cut_time) | timestamp < cut_time)]
+sub_05[, cut_time := NULL]
+setcolorder(sub_05, names(muddyfoot_sub))
+stopifnot("05_sub row count differs from the cut table" =
+            nrow(sub_05) == cut_table[individual_ID %in% kept_ids, sum(positions_kept)])
+saveRDS(sub_05, paste0(filtered_data_path, "05_muddyfoot_sub.rds"))
+message("\n05_muddyfoot_sub.rds: ", nrow(sub_05), " positions (", nrow(muddyfoot_sub) - nrow(sub_05),
+        " removed), ", uniqueN(sub_05$individual_ID), " fish")
+rm(muddyfoot_sub, sub_05)
+invisible(gc())
+
+# Shorten the 03 tracking objects. Error groups no longer present are dropped
+# and each position keeps the error of its own group.
+tels_cut <- lapply(setNames(kept_ids, kept_ids), function(id) {
+  tel <- tels_03[[id]]
+  cut <- cut_lookup[individual_ID == id, cut_time]
+  if (id %in% refit_ids) {
+    tel <- tel[tel$t < as.numeric(cut), ]
+    tel$class <- droplevels(tel$class)
+    uere(tel) <- uere_by_class[levels(tel$class)]
   }
-  
-  safe_cores <- max(1, safe_cores)  # Ensure at least 1 core
-  
-  message(sprintf("Using %d cores out of %d available", safe_cores, available))
-  return(safe_cores)
+  tel
+})
+stopifnot(
+  "Positions in tracking objects differ from the cut table" =
+    all(vapply(kept_ids, function(id) nrow(tels_cut[[id]]), numeric(1)) ==
+          cut_table[match(kept_ids, individual_ID), positions_kept]),
+  "Error variance does not match the group UERE" =
+    all(vapply(tels_cut[refit_ids], function(tel) {
+      isTRUE(all.equal(unname(tel$VAR.xy), unname((uere_by_class[as.character(tel$class)] * tel$HDOP)^2 / 2)))
+    }, logical(1))),
+  "Projection changed" = all(vapply(tels_cut, projection, character(1)) == tel_projection)
+)
+rm(tels_03)
+invisible(gc())
+
+for (sp in names(species_file_names)) {
+  ids <- sort(intersect(kept_ids, observed[species == sp, individual_ID]))
+  saveRDS(tels_cut[ids], paste0(telem_path, species_file_names[[sp]], "_muddyfoot_tel_thinned_final.rds"))
+  message(sp, ": ", length(ids), " fish saved")
 }
 
-# Function to assess initial model guess ------------------------------------
-assess_ctmm_guess <- function(telem_list) {
-  
-  message("\n=== Assessing Model Selection for Each Individual ===")
-  
-  for (i in seq_along(telem_list)) {
-    tel_i <- telem_list[[i]]
-    id_i <- names(telem_list)[i]
-    
-    # Run ctmm.guess
-    guess_i <- ctmm.guess(
-      tel_i,
-      CTMM = ctmm(error = TRUE),
-      interactive = FALSE
-    )
-    
-    # Determine model type by tau length
-    tau_len <- length(guess_i$tau)
-    
-    model_type <- case_when(
-      tau_len == 0 ~ "IID (uncorrelated)",
-      tau_len == 1 ~ "OU (range resident, no velocity autocorrelation)",
-      tau_len == 2 ~ "OUF (directional persistence + range residency)",
-      TRUE ~ "Unknown"
-    )
-    
-    # Print summary
-    message(sprintf("ID: %-10s | tau length = %d | guessed model = %s",
-                    id_i, tau_len, model_type))
+#==============================================================================
+# 4. MOVEMENT MODELS
+#==============================================================================
+
+for (sp in unique(sp_file)) dir.create(fit_dir_out(sp), recursive = TRUE, showWarnings = FALSE)
+dir.create(log_path, recursive = TRUE, showWarnings = FALSE)
+model_file <- function(id, what) file.path(fit_dir_out(sp_file[[id]]), paste0(id, "_ctmm_", what, ".rds"))
+
+# 4.1 Unchanged fish: copy the 03 model --------------------------------------
+for (id in copied_ids) {
+  for (what in c("best_fit", "selection")) {
+    from <- file.path(fit_dir_03(sp_file[[id]]), paste0(id, "_ctmm_", what, ".rds"))
+    stopifnot(file.copy(from, model_file(id, what), overwrite = TRUE, copy.date = TRUE))
   }
+  unlink(model_file(id, "cut_info"))
+}
+message("\nCopied the 03 model for ", length(copied_ids), " fish")
+
+# Fish left out: remove any old model so it is not picked up by mistake
+for (id in setdiff(observed$individual_ID, kept_ids)) {
+  unlink(c(model_file(id, "best_fit"), model_file(id, "selection"), model_file(id, "cut_info")))
 }
 
-# Parallel model selection function (UPDATED) ------------------------------
-fit_ctmm_species_parallel <- function(telem_list, species_name, lake_name = "muddyfoot",
-                                      max_cores = NULL, 
-                                      save_individual_fits = TRUE,
-                                      ic = "AICc") {
-  
-  message("\n", strrep("=", 80))
-  message("=== SELECTING BEST CTMM MODELS FOR ", toupper(species_name), " ===")
-  message(strrep("=", 80))
-  
-  # Assess expected models
-  assess_ctmm_guess(telem_list)
-  
-  # Create output directory
-  output_dir <- file.path(save_ctmm_path, paste0(lake_name, "_", species_name, "_fits"))
-  if (!dir.exists(output_dir)) {
-    dir.create(output_dir, recursive = TRUE)
-  }
-  
-  # Determine number of cores
-  n_cores <- get_safe_cores(max_cores = max_cores)
-  
-  # Set up parallel cluster
-  cl <- makeCluster(n_cores)
-  registerDoParallel(cl)
-  
-  # Export necessary objects to cluster
-  clusterExport(cl, c("telem_list", "species_name", "lake_name", "output_dir", 
-                      "save_individual_fits", "save_ctmm_path", "ic"),
-                envir = environment())
-  
-  message("\n=== Starting Parallel Model Selection ===")
-  message("Processing ", length(telem_list), " individuals using ", n_cores, " cores")
-  message("Information criterion: ", ic)
-  start_time <- Sys.time()
-  
-  # Parallel fitting with error handling
-  results <- foreach(
-    i = 1:length(telem_list),
-    .packages = c('ctmm'),
-    .errorhandling = 'pass',
-    .verbose = FALSE
-  ) %dopar% {
-    
-    tryCatch({
-      tel_i <- telem_list[[i]]
-      id_i <- names(telem_list)[i]
-      
-      ind_start <- Sys.time()
-      
-      # Get initial guess
-      guess_model <- ctmm.guess(
-        tel_i,
-        CTMM = ctmm(error = TRUE),
-        interactive = FALSE
-      )
-      
-      # Use ctmm.select to find best model
-      model_selection <- ctmm.select(
-        data = tel_i,
-        CTMM = guess_model,
-        method = "ML",
-        IC = ic,
-        verbose = TRUE
-      )
-      
-      # Extract the best model (first in the list)
-      best_model <- model_selection[[1]]
-      
-      ind_elapsed <- as.numeric(difftime(Sys.time(), ind_start, units = "secs"))
-      
-      # Save individual fit if requested
-      if (save_individual_fits) {
-        # Save both the selection results and best model
-        output_file_selection <- file.path(output_dir, paste0(id_i, "_ctmm_selection.rds"))
-        output_file_best <- file.path(output_dir, paste0(id_i, "_ctmm_best_fit.rds"))
-        
-        saveRDS(model_selection, file = output_file_selection)
-        saveRDS(best_model, file = output_file_best)
-      }
-      
-      # Clean up memory
-      gc(verbose = FALSE)
-      
-      list(
-        id = id_i,
-        selection = model_selection,  # Full selection results
-        best_fit = best_model,        # Best model only
-        time = ind_elapsed,
-        success = TRUE,
-        error = NULL
-      )
-      
-    }, error = function(e) {
-      list(
-        id = names(telem_list)[i],
-        selection = NULL,
-        best_fit = NULL,
-        time = NA,
-        success = FALSE,
-        error = as.character(e)
-      )
-    })
-  }
-  
-  # Stop cluster
+# 4.2 Shortened fish: refit ----------------------------------------------------
+# Same settings as script 03: initial guess with location error, then model
+# selection by maximum likelihood and AICc. The cut time is saved with each
+# model, so a rerun refits the fish if its cut time has changed.
+fit_one_fish <- function(task) {
+  start <- Sys.time()
+  result <- tryCatch({
+    guess <- ctmm::ctmm.guess(task$tel, CTMM = ctmm::ctmm(error = TRUE), interactive = FALSE)
+    selection <- ctmm::ctmm.select(task$tel, CTMM = guess, method = "ML", IC = "AICc", verbose = TRUE)
+    saveRDS(selection, task$selection_file)
+    saveRDS(selection[[1]], task$best_file)
+    saveRDS(list(cut_time = task$cut_time, positions = nrow(task$tel)), task$cut_info_file)
+    list(success = TRUE, error = NA_character_)
+  }, error = function(e) list(success = FALSE, error = conditionMessage(e)))
+  data.frame(individual_ID = task$id, success = result$success, error = result$error,
+             positions = nrow(task$tel),
+             minutes = round(as.numeric(difftime(Sys.time(), start, units = "mins")), 2),
+             finished = format(Sys.time(), "%Y-%m-%d %H:%M:%S"))
+}
+
+tasks <- lapply(setNames(refit_ids, refit_ids), function(id) {
+  list(id = id, tel = tels_cut[[id]], cut_time = cut_lookup[individual_ID == id, cut_time],
+       best_file = model_file(id, "best_fit"), selection_file = model_file(id, "selection"),
+       cut_info_file = model_file(id, "cut_info"))
+})
+already_refitted <- names(tasks)[vapply(tasks, function(task) {
+  file.exists(task$best_file) && file.exists(task$cut_info_file) &&
+    identical(readRDS(task$cut_info_file),
+              list(cut_time = task$cut_time, positions = nrow(task$tel)))
+}, logical(1))]
+if (skip_existing_fits && length(already_refitted) > 0) {
+  message("Skipping ", length(already_refitted), " fish already refitted for the same cut: ",
+          paste(already_refitted, collapse = ", "))
+  tasks <- tasks[setdiff(names(tasks), already_refitted)]
+}
+tasks <- tasks[order(-vapply(tasks, function(task) nrow(task$tel), numeric(1)))]
+
+n_cores <- max(1, min(max_cores, floor(detectCores() / 2), detectCores() - reserve_cores))
+if (length(tasks) > 0) {
+  message("\n=== Refitting ", length(tasks), " fish on ", min(n_cores, length(tasks)), " of ",
+          detectCores(), " cores (", format(Sys.time(), "%Y-%m-%d %H:%M"), ") ===")
+  cl <- makeCluster(min(n_cores, length(tasks)))
+  clusterEvalQ(cl, library(ctmm))
+  fit_log <- rbindlist(clusterApplyLB(cl, tasks, fit_one_fish))
   stopCluster(cl)
-  
-  total_elapsed <- as.numeric(difftime(Sys.time(), start_time, units = "mins"))
-  
-  # Process results
-  successful_fits <- sapply(results, function(x) x$success)
-  n_success <- sum(successful_fits)
-  n_failed <- sum(!successful_fits)
-  
-  message("\n=== Model Selection Complete ===")
-  message(sprintf("Total time: %.1f minutes", total_elapsed))
-  message(sprintf("Successful selections: %d/%d", n_success, length(telem_list)))
-  
-  if (n_failed > 0) {
-    message(sprintf("\nFailed selections: %d", n_failed))
-    failed_ids <- sapply(results[!successful_fits], function(x) x$id)
-    message("Failed IDs: ", paste(failed_ids, collapse = ", "))
-    
-    # Print error messages
-    for (i in which(!successful_fits)) {
-      message(sprintf("\n%s error: %s", results[[i]]$id, results[[i]]$error))
-    }
+  fit_log_file <- paste0(log_path, "05_muddyfoot_fit_log.csv")
+  fwrite(fit_log, fit_log_file, append = file.exists(fit_log_file))
+  message("Refitted: ", sum(fit_log$success), " of ", nrow(fit_log), " fish")
+  if (any(!fit_log$success)) {
+    warning("ctmm fitting failed for: ",
+            paste0(fit_log[success == FALSE, paste0(individual_ID, " (", error, ")")], collapse = "; "))
   }
-  
-  # Extract best models list
-  best_models_list <- lapply(results[successful_fits], function(x) x$best_fit)
-  names(best_models_list) <- sapply(results[successful_fits], function(x) x$id)
-  
-  # Extract full selection results list
-  selection_list <- lapply(results[successful_fits], function(x) x$selection)
-  names(selection_list) <- sapply(results[successful_fits], function(x) x$id)
-  
-  # Calculate timing statistics
-  fit_times <- sapply(results[successful_fits], function(x) x$time)
-  message(sprintf("\nTiming stats (seconds):"))
-  message(sprintf("  Mean: %.1f  |  Median: %.1f  |  Max: %.1f", 
-                  mean(fit_times), median(fit_times), max(fit_times)))
-  
-  # Print model summary
-  message("\n=== Model Selection Summary ===")
-  selected_models <- sapply(best_models_list, function(x) summary(x)$name)
-  model_table <- table(selected_models)
-  message("Selected models across individuals:")
-  print(model_table)
-  
-  # Save combined lists
-  if (length(best_models_list) > 0) {
-    output_best_file <- file.path(output_dir, paste0(lake_name, "_", species_name, "_best_models.rds"))
-    output_selection_file <- file.path(output_dir, paste0(lake_name, "_", species_name, "_all_selections.rds"))
-    
-    saveRDS(best_models_list, output_best_file)
-    saveRDS(selection_list, output_selection_file)
-    
-    message("\nBest models list saved to: ", output_best_file)
-    message("Full selection results saved to: ", output_selection_file)
-  }
-  
-  message("\n", strrep("=", 80))
-  
-  # Return comprehensive results
-  return(list(
-    best_models = best_models_list,      # List of best ctmm objects
-    selection_results = selection_list,  # Full selection results for each individual
-    all_results = results,
-    diagnostics = list(
-      total_time = total_elapsed,
-      n_success = n_success,
-      n_failed = n_failed,
-      failed_ids = if(n_failed > 0) sapply(results[!successful_fits], function(x) x$id) else NULL,
-      fit_times = fit_times,
-      model_counts = as.list(model_table)
-    )
-  ))
 }
-
-
-# Function to verify model fits ---------------------------------------------
-verify_fits <- function(telem_list, fit_list, species_name, n_check = NULL) {
-  
-  message("\n=== Verifying ", species_name, " Model Fits ===")
-  
-  if (length(fit_list) == 0) {
-    message("No fits to verify!")
-    return(invisible())
-  }
-  
-  # If n_check is NULL, check all individuals
-  if (is.null(n_check)) {
-    n_check <- length(fit_list)
-  }
-  
-  # Ensure n_check doesn't exceed available fits
-  n_check <- min(n_check, length(fit_list))
-  
-  message(sprintf("\nChecking %d out of %d individuals", n_check, length(fit_list)))
-  
-  # Loop through individuals to check
-  for (i in 1:n_check) {
-    id_i <- names(fit_list)[i]
-    
-    message("\n", strrep("-", 80))
-    message(sprintf("Individual %d/%d: %s", i, n_check, id_i))
-    message(strrep("-", 80))
-    
-    # Print summary
-    print(summary(fit_list[[i]]))
-    
-    # Create diagnostic plot
-    message("\nGenerating diagnostic plot...")
-    plot(telem_list[[id_i]], fit_list[[i]], error = FALSE)
-    
-    # Pause for user to review (except for last one)
-    if (i < n_check) {
-      message("\nPress [Enter] to continue to next individual, or type 'q' to quit verification...")
-      user_input <- readline()
-      if (tolower(trimws(user_input)) == 'q') {
-        message("Verification stopped by user.")
-        break
-      }
-    }
-  }
-  
-  message("\n", strrep("=", 80))
-  message("Verification complete!")
-  message(strrep("=", 80))
-}
-
-
-#=============================================================================-
-# 3. PREPARE DATA FOR REFITTING ####
-#=============================================================================-
-
-
-# Load filtered data
-muddyfoot_filt_data <- readRDS(paste0(filtered_data_path, "05_muddyfoot_sub.rds"))
-
-
-# Convert to Movebank format for ctmm package ------------------------------
-muddyfoot_movebank <- with(
-  muddyfoot_filt_data,
-  data.frame(
-    "timestamp" = timestamp,
-    "location.long" = Long,
-    "location.lat" = Lat,
-    "GPS.HDOP" = HDOP,
-    "individual-local-identifier" = individual_ID,
-    "species" = species,
-    "weight" = weight,
-    "total_length" = total_length,
-    "std_length" = std_length,
-    "treatment" = treatment,
-    "date" = date,
-    "exp_stage" = exp_stage,
-    "time_of_day" = time_of_day,
-    "found_alive" = found_alive,
-    "known_predated" = known_predated
-  )
-)
-
-# Free up memory ------------------------------------------------------------
-rm(muddyfoot_filt_data)
-gc()
-
-# Convert to telemetry object -----------------------------------------------
-message("\nConverting to ctmm telemetry object...")
-muddyfoot_tels <- as.telemetry(
-  muddyfoot_movebank,
-  timezone = "Europe/Stockholm",
-  timeformat = "%Y-%m-%d %H:%M:%S",
-  projection = NULL,  # Will be set to geometric median automatically
-  datum = "WGS84",
-  keep = c("species", "weight", "total_length", "std_length", "treatment",
-           "date", "exp_stage", "time_of_day", "found_alive", "known_predated")
-)
-
-message("Telemetry object created with ", length(muddyfoot_tels), " individuals")
-message("Projection: ", ctmm::projection(muddyfoot_tels[[1]]))
-message("Timezone: ", tz(muddyfoot_tels[[1]]$timestamp))
-
-
-# Incorporate UERE error into telemetry objects ------------------------------
-#load UERE
-muddyfoot_UERE <- readRDS(paste0(save_telem_path, "muddyfoot/muddyfoot_UERE.rds"))
-print(summary(muddyfoot_UERE))
-uere(muddyfoot_tels) <- muddyfoot_UERE
-
-
-#==============================================================================-
-# 4. ORGANISE INDIVIDUALS BY SPECIES ####
-#==============================================================================-
-
-# Verify individual order ---------------------------------------------------
-species_order <- muddyfoot_movebank %>%
-  dplyr::select(species, individual.local.identifier) %>%
-  distinct() %>%
-  arrange(individual.local.identifier)
-
-print(table(species_order$species))
-
-# Display the ordering to help with indexing
-print(species_order)
-
-# Split telemetry objects by species ---------------------------------------
-pike_ids <- species_order %>% filter(species == "Northern Pike") %>% pull(individual.local.identifier)
-perch_ids <- species_order %>% filter(species == "Perch") %>% pull(individual.local.identifier)
-roach_ids <- species_order %>% filter(species == "Roach") %>% pull(individual.local.identifier)
-
-pike_muddyfoot_tel <- muddyfoot_tels[names(muddyfoot_tels) %in% pike_ids]
-perch_muddyfoot_tel <- muddyfoot_tels[names(muddyfoot_tels) %in% perch_ids]
-roach_muddyfoot_tel <- muddyfoot_tels[names(muddyfoot_tels) %in% roach_ids]
-
-message("\nSpecies groups created:")
-message("Pike: ", length(pike_muddyfoot_tel), " individuals")
-message("Perch: ", length(perch_muddyfoot_tel), " individuals")
-message("Roach: ", length(roach_muddyfoot_tel), " individuals")
-
-# Save species-specific telemetry objects -----------------------------------
-saveRDS(pike_muddyfoot_tel, paste0(save_telem_path, "muddyfoot/pike_muddyfoot_tel_thinned_final.rds"))
-saveRDS(perch_muddyfoot_tel, paste0(save_telem_path, "muddyfoot/perch_muddyfoot_tel_thinned_final.rds"))
-saveRDS(roach_muddyfoot_tel, paste0(save_telem_path, "muddyfoot/roach_muddyfoot_tel_thinned_final.rds"))
-
-
-#==============================================================================#
-# 5. FIT CTMM MODELS - PIKE ####
-#==============================================================================#
-
-# Option to reload if needed ------------------------------------------------
-pike_muddyfoot_tel <- readRDS(paste0(save_telem_path, "muddyfoot/pike_muddyfoot_tel_thinned_final.rds"))
-
-if (length(pike_muddyfoot_tel) > 0) {
-  # Fit models using parallel processing -----------------------------------
-  pike_results <- fit_ctmm_species_parallel(
-    pike_muddyfoot_tel, 
-    "pike",
-    lake_name = "muddyfoot",
-    max_cores = 3,
-    ic = "AICc"
-  )
-  
-  muddyfoot_pike_best_models <- pike_results$best_models
-  muddyfoot_pike_selections <- pike_results$selection_results
-  
-  # Verify fits -----------------------------------------------------------
-  # To reload if needed:
-  # muddyfoot_pike_best_models <- readRDS(paste0(save_ctmm_path, "muddyfoot_pike_fits/muddyfoot_pike_best_models.rds"))
-  
-  verify_fits(pike_muddyfoot_tel, muddyfoot_pike_best_models, "Pike")
-} else {
-  message("\n*** No pike individuals found in Muddyfoot dataset ***")
-  muddyfoot_pike_best_models <- list()
-}
-
-#==============================================================================-
-# 6. FIT CTMM MODELS - PERCH ####
-#==============================================================================-
-
-# Option to reload if needed ------------------------------------------------
-perch_muddyfoot_tel <- readRDS(paste0(save_telem_path, "muddyfoot/perch_muddyfoot_tel_thinned_final.rds"))
-
-if (length(perch_muddyfoot_tel) > 0) {
-  # Fit models using parallel processing -----------------------------------
-  perch_cores <- ifelse(length(perch_muddyfoot_tel) > 15, 15, 3)
-  
-  perch_results <- fit_ctmm_species_parallel(
-    perch_muddyfoot_tel,
-    "perch",
-    lake_name = "muddyfoot",
-    max_cores = perch_cores,
-    ic = "AICc"
-  )
-  
-  muddyfoot_perch_best_models <- perch_results$best_models
-  muddyfoot_perch_selections <- perch_results$selection_results
-  
-  # Verify fits -----------------------------------------------------------
-  # To reload if needed:
-  # muddyfoot_perch_best_models <- readRDS(paste0(save_ctmm_path, "muddyfoot_perch_fits/muddyfoot_perch_best_models.rds"))
-  
-  verify_fits(perch_muddyfoot_tel, muddyfoot_perch_best_models, "Perch")
-} else {
-  message("\n*** No perch individuals found in Muddyfoot dataset ***")
-  muddyfoot_perch_best_models <- list()
-}
-
-#==============================================================================-
-# 6. FIT CTMM MODELS - ROACH ####
-#==============================================================================-
-
-# Option to reload if needed ------------------------------------------------
-roach_muddyfoot_tel <- readRDS(paste0(save_telem_path, "muddyfoot/roach_muddyfoot_tel_thinned_final.rds"))
-
-if (length(roach_muddyfoot_tel) > 0) {
-  # Fit models using parallel processing -----------------------------------
-  roach_cores <- ifelse(length(roach_muddyfoot_tel) > 15, 15, 3)
-  
-  roach_results <- fit_ctmm_species_parallel(
-    roach_muddyfoot_tel,
-    "roach",
-    lake_name = "muddyfoot",
-    max_cores = roach_cores,
-    ic = "AICc"
-  )
-  
-  muddyfoot_roach_best_models <- roach_results$best_models
-  muddyfoot_roach_selections <- roach_results$selection_results
-  
-  # Verify fits -----------------------------------------------------------
-  verify_fits(roach_muddyfoot_tel, muddyfoot_roach_best_models, "Roach")
-} else {
-  message("\n*** No roach individuals found in Muddyfoot dataset ***")
-  muddyfoot_roach_best_models <- list()
-}
-
-#=============================================================================-
-# 7. FINAL SUMMARY ####
-#=============================================================================-
-
-message("\n", strrep("=", 80))
-message("=== ALL CTMM MODEL SELECTIONS COMPLETED - LAKE MUDDYFOOT ===")
-message(strrep("=", 80))
-
-message("\nBest models selected:")
-message("  Pike: ", length(muddyfoot_pike_best_models), " individuals")
-message("  Perch: ", length(muddyfoot_perch_best_models), " individuals")
-message("  Roach: ", length(muddyfoot_roach_best_models), " individuals")
-message("  Total: ", length(muddyfoot_pike_best_models) + 
-          length(muddyfoot_perch_best_models) + 
-          length(muddyfoot_roach_best_models), " individuals")
-
-if (exists("pike_results") && length(pike_results$best_models) > 0) {
-  message("\nTotal processing times:")
-  message("  Pike: ", sprintf("%.1f", pike_results$diagnostics$total_time), " minutes")
-  message("  Pike model distribution:")
-  print(pike_results$diagnostics$model_counts)
-}
-if (exists("perch_results") && length(perch_results$best_models) > 0) {
-  message("  Perch: ", sprintf("%.1f", perch_results$diagnostics$total_time), " minutes")
-  message("  Perch model distribution:")
-  print(perch_results$diagnostics$model_counts)
-}
-if (exists("roach_results") && length(roach_results$best_models) > 0) {
-  message("  Roach: ", sprintf("%.1f", roach_results$diagnostics$total_time), " minutes")
-  message("  Roach model distribution:")
-  print(roach_results$diagnostics$model_counts)
-}
-
-message("\nOutput locations:")
-message("  Individual selections: ", save_ctmm_path, "muddyfoot_[species]_fits/[ID]_ctmm_selection.rds")
-message("  Individual best models: ", save_ctmm_path, "muddyfoot_[species]_fits/[ID]_ctmm_best_fit.rds")
-message("  Combined best models: ", save_ctmm_path, "muddyfoot_[species]_fits/muddyfoot_[species]_best_models.rds")
-message("  All selections: ", save_ctmm_path, "muddyfoot_[species]_fits/muddyfoot_[species]_all_selections.rds")
-
-message("\nTo reload best models:")
-message("  pike_models <- readRDS('", save_ctmm_path, "muddyfoot_pike_fits/muddyfoot_pike_best_models.rds')")
-message("  perch_models <- readRDS('", save_ctmm_path, "muddyfoot_perch_fits/muddyfoot_perch_best_models.rds')")
-message("  roach_models <- readRDS('", save_ctmm_path, "muddyfoot_roach_fits/muddyfoot_roach_best_models.rds')")
-
-message("\n", strrep("=", 80))
+rm(tasks)
+invisible(gc())
 
 #==============================================================================
-# NOTES ON USAGE
+# 5. COMBINE MODELS BY SPECIES AND SUMMARISE
 #==============================================================================
 
-# The updated workflow now:
-# 1. Uses ctmm.select to compare multiple candidate models per individual
-# 2. Saves both the full selection results and the best model for each individual
-# 3. Returns a list of best ctmm objects that can be used directly for downstream analyses
-# 4. Provides model selection summaries showing which models were most commonly selected
-#
-# Access the results:
-# - pike_results$best_models: List of best ctmm objects for each pike
-# - pike_results$selection_results: Full ctmm.select output for each pike (all candidate models)
-# - pike_results$diagnostics$model_counts: Summary of selected model types
-#
-# If your PC gets too loud or hot during processing:
-# 1. Reduce max_cores to 2-3 for all species
-# 2. Or use the sequential version:
-#    pike_results <- fit_ctmm_species_sequential(pike_muddyfoot_tel, "pike", "muddyfoot", ic = "AICc")
+ci_value <- function(ci, prefix, col = "est") {
+  row <- grep(prefix, rownames(ci), fixed = TRUE)
+  if (length(row) == 0) NA_real_ else ci[row[1], col]
+}
 
+model_rows <- list()
+for (sp in names(species_file_names)) {
+  ids <- sort(intersect(kept_ids, observed[species == sp, individual_ID]))
+  fitted_ids <- ids[file.exists(vapply(ids, model_file, character(1), what = "best_fit"))]
+  best_models <- setNames(lapply(fitted_ids, function(id) readRDS(model_file(id, "best_fit"))), fitted_ids)
+  selections  <- setNames(lapply(fitted_ids, function(id) readRDS(model_file(id, "selection"))), fitted_ids)
+  saveRDS(best_models, file.path(fit_dir_out(species_file_names[[sp]]),
+                                 paste0("muddyfoot_", species_file_names[[sp]], "_best_models.rds")))
+  saveRDS(selections, file.path(fit_dir_out(species_file_names[[sp]]),
+                                paste0("muddyfoot_", species_file_names[[sp]], "_all_selections.rds")))
+  stopifnot("A model's projection differs from the tracking objects" =
+              all(vapply(best_models, function(m) m@info$projection, character(1)) == tel_projection))
+  for (id in fitted_ids) {
+    m <- best_models[[id]]
+    s <- summary(m, units = FALSE)   # SI units: m, m^2, s
+    model_rows[[id]] <- data.table(
+      individual_ID = id, species = sp, treatment = observed[individual_ID == id, treatment],
+      source = fifelse(id %in% refit_ids, "refitted (shortened track)", "copied from 03"),
+      positions = nrow(tels_cut[[id]]), model = s$name, AICc = m$AICc,
+      area_m2 = ci_value(s$CI, "area"),
+      tau_position_h = ci_value(s$CI, "τ[position]") / 3600,
+      tau_velocity_s = ci_value(s$CI, "τ[velocity]"),
+      speed_m_s = ci_value(s$CI, "speed"))
+  }
+  message(sp, ": ", length(fitted_ids), " of ", length(ids), " fish have a model")
+}
+model_summary <- rbindlist(model_rows)
+fwrite(model_summary, paste0(output_path, "05_muddyfoot_ctmm_model_summary.csv"))
+
+missing_models <- setdiff(kept_ids, model_summary$individual_ID)
+if (length(missing_models) > 0) {
+  warning("No model yet for: ", paste(missing_models, collapse = ", "),
+          ". Rerun the script to fit them (finished fish are skipped).")
+}
+
+message("\n=== Selected models (species x treatment) ===")
+print(dcast(model_summary[, .N, by = .(species, treatment, model)],
+            species + model ~ treatment, value.var = "N", fill = 0))
+
+#==============================================================================
+# 6. DIAGNOSTIC PLOTS (optional)
+#==============================================================================
+
+if (make_fit_plots) {
+  dir.create(figure_path, recursive = TRUE, showWarnings = FALSE)
+  pdf(paste0(figure_path, "05_refitted_fish.pdf"), width = 8, height = 8)
+  for (id in intersect(refit_ids, model_summary$individual_ID)) {
+    m <- readRDS(model_file(id, "best_fit"))
+    plot(tels_cut[[id]], m, error = FALSE,
+         main = paste0(id, " - ", summary(m)$name, " (cut ",
+                       format(cut_lookup[individual_ID == id, cut_time], "%d %b %H:%M"), ")"))
+  }
+  dev.off()
+  message("Diagnostic plots saved to ", figure_path)
+}
+
+#==============================================================================
+# 7. SESSION INFO
+#==============================================================================
+
+writeLines(capture.output(sessionInfo()), paste0(log_path, "05_muddyfoot_sessionInfo.txt"))
+message("\n=== Script 05 complete ===")

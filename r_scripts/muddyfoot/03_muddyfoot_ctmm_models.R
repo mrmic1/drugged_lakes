@@ -13,8 +13,8 @@
 #   5. Optional: diagnostic plots.
 #
 # These models use each fish's full track, including any positions after it
-# died or was eaten; they are used by script 05 to detect encounters and
-# predation. Script 06 refits the models after those positions are removed.
+# died or was eaten; they are used by scripts 04a and 04b to detect encounters and
+# predation. Script 05 refits the models after those positions are removed.
 #
 # Run from the project folder:  Rscript r_scripts/muddyfoot/03_muddyfoot_ctmm_models.R
 #==============================================================================
@@ -39,10 +39,10 @@ figure_path        <- "./figures/muddyfoot/ctmm_fits_03/"
 
 # Full-track fits from this script are saved in their own sub-folder,
 # data/ctmm_fits/muddyfoot_<species>_fits/03_full_tracks/.
-# They are used by 05 (encounter / predation detection). Script 06 refits the
+# They are used by 04a and 04b (encounter / predation detection). Script 05 refits the
 # models after removing post-mortality and post-predation positions and saves
 # those refits in data/ctmm_fits/muddyfoot_<species>_fits/; they are used by
-# 08-10. The sub-folder keeps 06 from overwriting these fits, and is excluded
+# 08-10. The sub-folder keeps 05 from overwriting these fits, and is excluded
 # from git (data/.gitignore).
 fits_subdir <- "03_full_tracks"
 
@@ -145,7 +145,7 @@ gc()
 # Map projection ------------------------------------------------------------
 # All fish use one flat map projection, centred on the middle of all
 # positions. The models inherit it, so pike and prey are in the same
-# coordinates when distances between them are calculated in script 05.
+# coordinates when distances between them are calculated in script 04a.
 projection(muddyfoot_tels) <- ctmm::median(muddyfoot_tels)
 stopifnot("Fish do not share one projection" =
             length(unique(vapply(muddyfoot_tels, projection, character(1)))) == 1)
@@ -224,7 +224,7 @@ dir.create(log_path, recursive = TRUE, showWarnings = FALSE)
 # Models are fitted by maximum likelihood (ML) rather than ctmm's default
 # (pHREML) because it is faster. With thousands of positions per fish the two
 # give practically the same result, and these models are only used to
-# calculate distances in script 05.
+# calculate distances in script 04a.
 fit_one_fish <- function(task) {
   start <- Sys.time()
   result <- tryCatch({

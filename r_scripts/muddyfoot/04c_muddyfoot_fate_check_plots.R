@@ -2,9 +2,8 @@
 # Lake Muddyfoot - Check pages for proposed fates ####
 # =================================================================-
 #
-# One page per prey fish whose fate needs checking by hand: every fish not
-# recovered alive, and any fish recovered alive whose tracking shows a
-# signature. Each page shows:
+# One page per prey fish not recovered alive at drain-down (fish recovered
+# alive are not searched for predation or mortality). Each page shows:
 #   A. Daily share of paired tracking time within the encounter distance of
 #      each pike (a tag inside a pike stays close to that one pike).
 #   B. Daily spread of the fish's positions against the reference-tag
@@ -76,9 +75,7 @@ close_col <- paste0("close_min_", main_lab)
 pike_ids  <- sort(names(tels$pike))
 names(pike_colours) <- pike_ids[seq_along(pike_colours)]
 
-to_check <- fate[proposed_fate != "recovered alive" |
-                   (!is.na(conflict) & conflict != "") |
-                   !signature %in% c("none", "tracking ended early")]
+to_check <- fate[found_alive != 1]
 message(nrow(to_check), " fish to check")
 
 

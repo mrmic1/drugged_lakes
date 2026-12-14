@@ -150,6 +150,16 @@ print(daily_prey_tbl[, .(prey_days = .N,
 #
 # Candidates for checking by hand, not confirmed predation. See the settings
 # in R/encounter_functions.R for the signatures.
+#
+# Fish recovered alive at drain-down are not searched: they were neither
+# eaten nor dead, so any signature in their tracks is a false alarm.
+#
+# Ingestion counts as telemetry-inferred predation only with co-movement
+# (the tag moved with the pike when it swam). Co-location with a pike that
+# never swam cannot be told apart from a prey fish resting beside a resting
+# pike, so it is reported as possible ingestion, for checking by hand. A tag
+# that was already stationary before the co-location began is treated as a
+# stationary tag (a pike resting near a dead fish or a dropped tag).
 # =================================================================-
 
 message("\n=== TELEMETRY-INFERRED PREDATION AND MORTALITY ===")
@@ -168,13 +178,16 @@ prey_hours <- c(lapply(tels$perch, hourly_positions, min_n = min_fixes_per_hour)
 pike_hours <- lapply(tels$pike, hourly_positions, min_n = min_fixes_per_hour)
 
 ## 4.3 (a) Ingestion: sustained co-location with one pike ----
-hourly_coloc <- hourly_colocation(all_distances, encounter_distance_m, grid_interval_s)
+recovered_alive <- post_biometric_cols[found_alive == 1, individual_ID]
+search_ids <- setdiff(prey_ids, recovered_alive)
+message(length(search_ids), " prey searched (", length(recovered_alive), " recovered alive not searched)")
+hourly_coloc <- hourly_colocation(all_distances[Prey_ID %in% search_ids], encounter_distance_m, grid_interval_s)
 main_events <- encounter_events_tbl[distance_m == encounter_distance_m]
 ingestion <- ingestion_candidates(hourly_coloc, prey_hours, pike_hours, main_events)
 
 ## 4.4 (b) Stationary to the end, and any encounter just before ----
 prey_tels <- c(tels$perch, tels$roach)
-release <- release_candidates(prey_tels, prey_hours, main_events, stationary_ref)
+release <- release_candidates(prey_tels[search_ids], prey_hours[search_ids], main_events, stationary_ref)
 
 # Daily position spread of every prey fish and the thresholds, for the
 # check pages drawn by script 04c
@@ -216,17 +229,25 @@ rel <- release[, .(Prey_ID, stationary_onset = as_time(stationary_onset), statio
                    earlier_pike, earlier_encounter_gap_h, earlier_close_min)]
 candidates <- merge(candidates, rel, by = "Prey_ID", all.x = TRUE)
 
-# Signature, in order of strength of evidence
+# Signature, in order of strength of evidence. A tag already stationary
+# before co-location began is not counted as ingestion.
+candidates[, stationary_first := !is.na(stationary_onset) & !is.na(colocation_start) &
+             stationary_onset < colocation_start]
 candidates[, signature := fcase(
-  !is.na(predator),        "ingestion",
-  !is.na(release_pike),    "encounter then stationary",
-  !is.na(stationary_onset), "stationary, no encounter before",
-  track_ended_early & found_alive == 0 & found_dead == 0, "tracking ended early",
+  found_alive == 1,                                   "not searched (recovered alive)",
+  !is.na(predator) & tag_followed_hours >= min_comove_hours & !stationary_first, "ingestion",
+  !is.na(release_pike),                               "encounter then stationary",
+  !is.na(stationary_onset),                           "stationary, no encounter before",
+  !is.na(predator),                                   "possible ingestion (pike not seen swimming)",
+  track_ended_early & found_dead == 0,                "tracking ended early",
   default = "none")]
-candidates[, inferred_pike := fifelse(signature == "ingestion", predator,
-                                      fifelse(signature == "encounter then stationary", release_pike, NA_character_))]
+candidates[, inferred_pike := fcase(
+  signature %in% c("ingestion", "possible ingestion (pike not seen swimming)"), predator,
+  signature == "encounter then stationary", release_pike,
+  default = NA_character_)]
 candidates[, inferred_date := as.Date(fcase(
-  signature == "ingestion", fifelse(is.na(first_encounter), colocation_start, first_encounter),
+  signature %in% c("ingestion", "possible ingestion (pike not seen swimming)"),
+    fifelse(is.na(first_encounter), colocation_start, first_encounter),
   signature %in% c("encounter then stationary", "stationary, no encounter before"), stationary_onset,
   signature == "tracking ended early", track_end),
   tz = tz)]
@@ -250,9 +271,6 @@ fwrite(hourly_coloc[tracked_min >= min_tracked_min & share_close >= colocated_sh
 message("\nSignatures by species and treatment:")
 print(dcast(candidates[, .N, by = .(Species, prey_treatment, signature)],
             Species + prey_treatment ~ signature, value.var = "N", fill = 0))
-message("\nFish recovered alive that show a signature (false positives):")
-print(candidates[found_alive == 1 & signature != "none",
-                 .(Prey_ID, Species, signature, inferred_pike, inferred_date)])
 message("\nFish with independent evidence of predation:")
 print(candidates[found_predated == 1, .(Prey_ID, Species, signature, inferred_pike, inferred_date,
                                         colocated_hours, runner_up_hours, evidence)])
@@ -264,12 +282,13 @@ rm(hourly_coloc); invisible(gc())
 #
 # One row per prey fish: what was found at drain-down, what the tracking
 # suggests, and a proposed time after which its data should not be
-# used (cut_time). Script 06 and the encounter-rate analysis remove data
+# used (cut_time). Script 05 and the encounter-rate analysis remove data
 # from cut_time on.
 #
 # The proposals are for checking by hand. The table is rewritten on every
-# run, so record decisions in final_fate, final_cut_time and check_notes of a
-# copy saved as muddyfoot_fate_decisions.csv (not overwritten here).
+# run, so record decisions in final_fate, final_cut_time, final_pike and
+# check_notes of a copy saved as muddyfoot_fate_decisions.csv (not
+# overwritten here). Leave final_pike blank if the predator is not known.
 #
 # Proposed fate, in order of precedence:
 #   recovered alive                - Found = 1; no cut, whatever the tracking shows
@@ -278,6 +297,8 @@ rm(hourly_coloc); invisible(gc())
 #   telemetry-inferred predation   - ingestion signature
 #   telemetry-inferred predation, tag released - encounter then stationary
 #   telemetry-inferred mortality   - stationary with no encounter before
+#   fate unknown, possible predation - co-location with a pike that was
+#                                    not seen swimming (check by hand)
 #   fate unknown, tracking ended early
 #   fate unknown                   - not found, no signature
 # Cut time: start of the first encounter with the inferred predator (or of
@@ -297,6 +318,7 @@ fate[, proposed_fate := fcase(
   signature == "ingestion",                      "telemetry-inferred predation",
   signature == "encounter then stationary",      "telemetry-inferred predation, tag released",
   signature == "stationary, no encounter before", "telemetry-inferred mortality",
+  signature == "possible ingestion (pike not seen swimming)", "fate unknown, possible predation",
   signature == "tracking ended early",           "fate unknown, tracking ended early",
   default =                                      "fate unknown")]
 fate[, proposed_cut_time := as_time(fcase(
@@ -306,8 +328,6 @@ fate[, proposed_cut_time := as_time(fcase(
   default = NA_real_))]
 # Tracking that conflicts with the drain-down record, for checking
 fate[, conflict := fcase(
-  found_alive == 1 & signature != "none" & signature != "tracking ended early",
-    "recovered alive but tracking shows a signature",
   found_predated == 1 & signature != "ingestion",
     "recovered evidence of predation but no ingestion signature",
   found_dead == 1 & signature %in% c("ingestion", "encounter then stationary"),
@@ -319,7 +339,8 @@ fate_cols <- c("Prey_ID", "Species", "prey_treatment", "found_alive", "found_pre
                "runner_up", "ambiguous", "earlier_pike", "earlier_encounter_gap_h",
                "track_end", "proposed_fate", "proposed_cut_time", "conflict")
 fate <- fate[, ..fate_cols]
-fate[, `:=`(final_fate = NA_character_, final_cut_time = as.POSIXct(NA), check_notes = NA_character_)]
+fate[, `:=`(final_fate = NA_character_, final_cut_time = as.POSIXct(NA), final_pike = NA_character_,
+            check_notes = NA_character_)]
 setorder(fate, proposed_fate, Species, Prey_ID)
 fwrite(fate, file.path(paths$encounters, "muddyfoot_fate_table_proposed.csv"), dateTimeAs = "write.csv")
 
@@ -360,16 +381,21 @@ if (any(!is.na(fate$conflict))) {
 message("\n=== TABLES FOR THE TREATMENT COMPARISON ===")
 
 ## 6.1 Cut times ----
-cuts <- fate[, .(Prey_ID, proposed_fate, cut_time = proposed_cut_time, cut_source = "proposed")]
+cuts <- fate[, .(Prey_ID, proposed_fate, cut_time = proposed_cut_time, pike = inferred_pike,
+                 cut_source = "proposed")]
 decisions_file <- file.path(paths$encounters, "muddyfoot_fate_decisions.csv")
 if (file.exists(decisions_file)) {
-  dec <- fread(decisions_file, colClasses = list(character = c("Prey_ID", "final_fate", "final_cut_time")))
+  dec <- fread(decisions_file, colClasses = "character")
+  if (!"final_pike" %in% names(dec)) dec[, final_pike := NA_character_]
   dec <- dec[!is.na(final_fate) & final_fate != "",
              .(Prey_ID, final_fate,
-               final_cut_time = as.POSIXct(fifelse(final_cut_time == "", NA_character_, final_cut_time), tz = tz))]
+               final_cut_time = as.POSIXct(fifelse(final_cut_time == "", NA_character_, final_cut_time), tz = tz),
+               final_pike = fifelse(final_pike == "", NA_character_, final_pike))]
+  stopifnot("Unknown pike in muddyfoot_fate_decisions.csv" =
+              all(na.omit(dec$final_pike) %in% names(tels$pike)))
   stopifnot("Unknown fish in muddyfoot_fate_decisions.csv" = all(dec$Prey_ID %in% cuts$Prey_ID))
   cuts[dec, on = "Prey_ID", `:=`(proposed_fate = i.final_fate, cut_time = i.final_cut_time,
-                                 cut_source = "decision")]
+                                 pike = i.final_pike, cut_source = "decision")]
   message(sum(cuts$cut_source == "decision"), " fates from muddyfoot_fate_decisions.csv")
 } else {
   message("No muddyfoot_fate_decisions.csv: using proposed cut times, not yet checked by hand")
@@ -424,8 +450,10 @@ fwrite(prey_rates_pike_trt, file.path(paths$encounters, "muddyfoot_prey_encounte
 # (found dead or telemetry-inferred), or none.
 starts <- all_distances[, .(start_time = as_time(min(t))), by = Prey_ID]
 tte <- merge(cuts, starts, by = "Prey_ID")
-tte <- merge(tte, fate[, .(Prey_ID, Species, prey_treatment, inferred_pike, pike_treatment, track_end)], by = "Prey_ID")
-tte[, event := fcase(grepl("predat", fate), "predation",
+tte <- merge(tte, fate[, .(Prey_ID, Species, prey_treatment, track_end)], by = "Prey_ID")
+setnames(tte, "pike", "inferred_pike")
+tte <- merge(tte, pike_trt[, .(inferred_pike = Pred_ID, pike_treatment)], by = "inferred_pike", all.x = TRUE)
+tte[, event := fcase(grepl("predat", fate) & !grepl("possible", fate), "predation",
                      grepl("mortality|found dead", fate), "mortality",
                      default = "none")]
 tte[, end_time := fifelse(event != "none" & !is.na(cut_time), cut_time, track_end)]

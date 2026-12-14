@@ -1,0 +1,59 @@
+Prey_ID,Species,prey_treatment,fate,event,event_timed,start_time,end_time,days,inferred_pike,pike_treatment,cut_time,cut_source,track_end
+F59682,Perch,Control,"fate unknown, tracking ended early",none,FALSE,2022-09-24 15:39:00,2022-10-05 12:15:36,10.8587607434502,,,,proposed,2022-10-05 12:15:36
+F59683,Roach,Control,mortality (researcher's records and telemetry),mortality,TRUE,2022-09-24 15:39:00,2022-09-29 08:00:00,4.68125,,,2022-09-29 08:00:00,decision,2022-10-05 12:37:15
+F59684,Roach,Control,recovered alive,none,FALSE,2022-09-24 15:39:00,2022-10-30 16:10:26,36.0635016078474,,,,proposed,2022-10-30 16:10:26
+F59685,Perch,Control,recovered alive,none,FALSE,2022-09-24 15:38:30,2022-10-30 15:34:30,36.0388935413901,,,,proposed,2022-10-30 15:34:30
+F59686,Perch,Control,"fate unknown, tracking ended early",none,FALSE,2022-09-24 15:39:00,2022-10-08 09:14:41,13.7331134854864,,,,proposed,2022-10-08 09:14:41
+F59687,Roach,Control,"fate unknown, tracking ended early",none,FALSE,2022-09-24 15:39:00,2022-10-01 22:37:02,7.29030829826439,,,,proposed,2022-10-01 22:37:02
+F59688,Perch,Control,recovered alive,none,FALSE,2022-09-24 15:38:30,2022-10-30 16:04:36,36.0597949430898,,,,proposed,2022-10-30 16:04:36
+F59689,Perch,Control,found dead,mortality,FALSE,2022-09-24 15:38:30,2022-10-14 10:44:34,19.7958861245022,,,,proposed,2022-10-14 10:44:34
+F59690,Roach,Control,recovered alive,none,FALSE,2022-09-24 15:38:30,2022-10-30 16:13:47,36.0661797515275,,,,proposed,2022-10-30 16:13:47
+F59693,Perch,Control,found dead,mortality,FALSE,2022-09-24 15:38:30,2022-10-29 16:44:48,35.0460477001965,,,,proposed,2022-10-29 16:44:48
+F59694,Perch,Control,recovered alive,none,FALSE,2022-09-24 15:39:00,2022-10-30 16:09:56,36.0631499886347,,,,proposed,2022-10-30 16:09:56
+F59695,Roach,Control,recovered alive,none,FALSE,2022-09-24 15:38:30,2022-10-30 04:53:02,35.5934343801853,,,,proposed,2022-10-30 04:53:02
+F59696,Roach,Control,recovered alive,none,FALSE,2022-09-24 15:43:00,2022-10-30 16:15:16,36.0640797611795,,,,proposed,2022-10-30 16:15:16
+F59697,Perch,Control,recovered alive,none,FALSE,2022-09-24 16:01:00,2022-10-30 16:12:19,36.0495365387615,,,,proposed,2022-10-30 16:12:19
+F59698,Perch,Control,"fate unknown, tracking ended early",none,FALSE,2022-09-24 15:38:30,2022-10-05 16:12:17,11.0234721265512,,,,proposed,2022-10-05 16:12:17
+F59699,Perch,Control,recovered alive,none,FALSE,2022-09-24 15:38:30,2022-10-29 17:00:30,35.0569461592811,,,,proposed,2022-10-29 17:00:30
+F59700,Roach,Control,recovered alive,none,FALSE,2022-09-24 15:38:30,2022-10-30 16:10:15,36.063718979756,,,,proposed,2022-10-30 16:10:15
+F59702,Perch,Control,recovered alive,none,FALSE,2022-09-24 15:39:00,2022-10-30 16:12:44,36.0651016209026,,,,proposed,2022-10-30 16:12:44
+F59704,Roach,Control,recovered alive,none,FALSE,2022-09-24 15:39:00,2022-10-30 16:14:57,36.0666367801168,,,,proposed,2022-10-30 16:14:57
+F59705,Roach,Control,recovered alive,none,FALSE,2022-09-24 15:38:30,2022-10-30 16:14:55,36.0669651453832,,,,proposed,2022-10-30 16:14:55
+F59706,Roach,Control,recovered alive,none,FALSE,2022-09-24 15:38:30,2022-10-30 16:12:11,36.0650620482972,,,,proposed,2022-10-30 16:12:11
+F59708,Perch,Control,recovered alive,none,FALSE,2022-09-24 15:38:30,2022-10-30 16:06:22,36.0610214804858,,,,proposed,2022-10-30 16:06:22
+F59709,Roach,Control,"fate unknown, tracking ended early",none,FALSE,2022-09-24 15:38:30,2022-10-05 11:23:12,10.8227090928345,,,,proposed,2022-10-05 11:23:12
+F59710,Roach,Control,recovered alive,none,FALSE,2022-09-24 15:39:00,2022-10-30 16:15:32,36.0670381292701,,,,proposed,2022-10-30 16:15:32
+F59711,Perch,Control,recovered alive,none,FALSE,2022-09-24 15:38:30,2022-10-30 16:14:41,36.0667956301956,,,,proposed,2022-10-30 16:14:41
+F59712,Perch,Control,"fate unknown, tracking ended early",none,FALSE,2022-09-24 15:41:00,2022-10-28 17:44:02,34.0854426502078,,,,proposed,2022-10-28 17:44:02
+F59713,Roach,Control,recovered alive,none,FALSE,2022-09-24 15:39:00,2022-10-30 16:14:54,36.0665982877546,,,,proposed,2022-10-30 16:14:54
+F59714,Perch,Mix,recovered alive,none,FALSE,2022-09-24 15:40:00,2022-10-30 15:54:24,36.051668073982,,,,proposed,2022-10-30 15:54:24
+F59715,Perch,Mix,recovered alive,none,FALSE,2022-09-24 15:38:30,2022-10-30 16:13:21,36.0658742937501,,,,proposed,2022-10-30 16:13:21
+F59717,Perch,Mix,found dead,mortality,FALSE,2022-09-24 15:38:30,2022-10-30 16:10:58,36.0642243875812,,,,proposed,2022-10-30 16:10:58
+F59720,Perch,Mix,"fate unknown, tracking ended early",none,FALSE,2022-09-24 15:39:00,2022-10-05 14:13:08,10.9403749628475,,,,proposed,2022-10-05 14:13:08
+F59722,Perch,Mix,recovered alive,none,FALSE,2022-09-24 15:38:30,2022-10-25 17:34:07,31.0802914454622,,,,proposed,2022-10-25 17:34:07
+F59724,Perch,Mix,recovered alive,none,FALSE,2022-09-24 15:39:00,2022-10-30 16:04:58,36.0597059916898,,,,proposed,2022-10-30 16:04:58
+F59725,Roach,Mix,recovered alive,none,FALSE,2022-09-24 15:38:30,2022-10-30 15:59:11,36.0560318063889,,,,proposed,2022-10-30 15:59:11
+F59727,Perch,Mix,recovered alive,none,FALSE,2022-09-24 15:39:00,2022-10-30 16:10:48,36.0637540562727,,,,proposed,2022-10-30 16:10:48
+F59728,Perch,Mix,recovered alive,none,FALSE,2022-09-24 15:39:00,2022-10-30 16:15:19,36.0668890120475,,,,proposed,2022-10-30 16:15:19
+F59729,Roach,Mix,fate unknown,none,FALSE,2022-09-24 15:38:30,2022-10-30 16:15:32,36.0673868900565,,,,proposed,2022-10-30 16:15:32
+F59730,Perch,Mix,recovered alive,none,FALSE,2022-09-24 15:38:30,2022-10-30 16:04:39,36.05983120926,,,,proposed,2022-10-30 16:04:39
+F59732,Roach,Mix,recovered alive,none,FALSE,2022-09-24 15:38:30,2022-10-30 16:13:27,36.0659469886235,,,,proposed,2022-10-30 16:13:27
+F59733,Perch,Mix,recovered alive,none,FALSE,2022-09-24 15:38:30,2022-10-30 16:05:20,36.0603045584372,,,,proposed,2022-10-30 16:05:20
+F59734,Perch,Mix,recovered alive,none,FALSE,2022-09-24 15:38:30,2022-10-30 15:53:06,36.0518135059018,,,,proposed,2022-10-30 15:53:06
+F59735,Perch,Mix,"fate unknown, tracking ended early",none,FALSE,2022-09-24 15:39:30,2022-10-05 15:24:03,10.9892761852427,,,,proposed,2022-10-05 15:24:03
+F59736,Perch,Mix,recovered alive,none,FALSE,2022-09-24 15:39:00,2022-10-30 10:18:33,35.8191325455435,,,,proposed,2022-10-30 10:18:33
+F59737,Perch,Mix,recovered alive,none,FALSE,2022-09-24 15:38:30,2022-10-30 16:06:45,36.061286058368,,,,proposed,2022-10-30 16:06:45
+F59740,Roach,Mix,recovered alive,none,FALSE,2022-09-24 15:39:30,2022-10-30 16:14:53,36.0662391835424,,,,proposed,2022-10-30 16:14:53
+F59741,Roach,Mix,recovered alive,none,FALSE,2022-09-24 15:38:30,2022-10-30 16:15:21,36.0672582206599,,,,proposed,2022-10-30 16:15:21
+F59742,Roach,Mix,fate unknown,none,FALSE,2022-09-24 15:38:30,2022-10-30 16:15:31,36.0673801681123,,,,proposed,2022-10-30 16:15:31
+F59743,Roach,Mix,recovered alive,none,FALSE,2022-09-24 15:40:00,2022-10-30 16:15:38,36.0664217635079,,,,proposed,2022-10-30 16:15:38
+F59744,Roach,Mix,recovered alive,none,FALSE,2022-09-24 15:39:00,2022-10-30 16:15:34,36.0670701935308,,,,proposed,2022-10-30 16:15:34
+F59745,Roach,Mix,"fate unknown, tracking ended early",none,FALSE,2022-09-24 15:39:00,2022-10-07 20:36:23,13.2065263141085,,,,proposed,2022-10-07 20:36:23
+F59746,Roach,Mix,recovered alive,none,FALSE,2022-09-24 15:38:30,2022-10-30 16:07:58,36.0621325549539,,,,proposed,2022-10-30 16:07:58
+F59748,Roach,Mix,recovered alive,none,FALSE,2022-09-24 15:39:00,2022-10-30 16:15:13,36.0668261672446,,,,proposed,2022-10-30 16:15:13
+F59726,Perch,Mix,found dead,mortality,FALSE,2022-09-24 15:38:30,2022-10-22 14:17:31,27.9437652949078,F59880,Control,,proposed,2022-10-22 14:17:31
+F59692,Perch,Control,predated (recovered evidence),predation,TRUE,2022-09-24 15:39:00,2022-10-19 09:12:30,24.7315972222222,F59882,Control,2022-10-19 09:12:30,proposed,2022-10-30 15:56:40
+F59738,Roach,Mix,predated (researcher's records and telemetry),predation,TRUE,2022-09-24 15:39:00,2022-10-18 19:33:00,24.1625,F59884,Mix,2022-10-18 19:33:00,decision,2022-10-30 16:01:23
+F59701,Roach,Control,telemetry-inferred predation,predation,TRUE,2022-09-24 15:38:30,2022-10-14 00:47:00,19.3809027777778,F59885,Mix,2022-10-14 00:47:00,proposed,2022-10-30 14:18:17
+F59719,Roach,Mix,telemetry-inferred predation,predation,TRUE,2022-09-24 15:42:00,2022-10-06 10:29:00,11.7826388888889,F59885,Mix,2022-10-06 10:29:00,proposed,2022-10-30 12:22:21
+F59731,Roach,Mix,telemetry-inferred predation,predation,TRUE,2022-09-24 15:38:30,2022-09-24 15:45:00,0.00451388888888889,F59885,Mix,2022-09-24 15:45:00,proposed,2022-10-04 10:32:36

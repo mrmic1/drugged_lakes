@@ -15,7 +15,7 @@
 #   5. Writes per-fish summary tables, and optionally daily track maps.
 #
 # The cleaning steps and settings are shared by all lakes and are in
-# R/vps_filter_functions.R. Fish deaths are handled in script 06.
+# R/vps_filter_functions.R. Fish deaths are handled in script 05.
 #
 # Coordinates in the saved tables:
 #   longitude/latitude (02) and Long/Lat (03): degrees (WGS84).

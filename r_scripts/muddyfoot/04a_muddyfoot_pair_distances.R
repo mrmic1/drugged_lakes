@@ -51,7 +51,7 @@ species_names   <- c(pike = "Northern Pike", perch = "Perch", roach = "Roach")
 
 # Parallel runs. The script never uses more than half of the computer's
 # cores, whatever max_cores is set to, so the computer stays usable.
-max_cores     <- 12
+max_cores     <- 3
 reserve_cores <- 2
 
 # TRUE = skip pairs whose file already exists (to resume a stopped run).
