@@ -1,0 +1,4 @@
+individual_ID,species,positions,days,final_model,final_AICc,daily_model,daily_AICc,dAICc_daily_minus_final,final_area_low,final_area,final_area_high,final_area_DOF,daily_area_low,daily_area,daily_area_high,daily_area_DOF,akde_error_daily
+F59729,roach,65530,36.1,OU anisotropic error,485847.2,OU anisotropic error harmonic 1,485846.4,-0.9,307.6,321.1,334.9,2128,307.3,320.8,334.5,2136.5,
+F59727,perch,36229,36.1,OUF anisotropic error,268397.7,OU error harmonic 0,271148.7,2751,366.7,379.9,393.3,3125.2,398.2,420.7,443.7,1314.8,
+F59683,roach,9841,4.7,OU anisotropic error,45556.4,OUF anisotropic error harmonic 5,45550.3,-6,196.8,228.1,261.7,189.5,189.8,216.7,245.4,234,
