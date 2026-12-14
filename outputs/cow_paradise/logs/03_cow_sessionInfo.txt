@@ -1,0 +1,29 @@
+R version 4.5.2 (2025-10-31 ucrt)
+Platform: x86_64-w64-mingw32/x64
+Running under: Windows 11 x64 (build 26100)
+
+Matrix products: default
+  LAPACK version 3.12.1
+
+locale:
+[1] LC_COLLATE=English_Australia.utf8  LC_CTYPE=English_Australia.utf8   
+[3] LC_MONETARY=English_Australia.utf8 LC_NUMERIC=C                      
+[5] LC_TIME=English_Australia.utf8    
+
+time zone: Europe/Stockholm
+tzcode source: internal
+
+attached base packages:
+[1] parallel  stats     graphics  grDevices utils     datasets  methods  
+[8] base     
+
+other attached packages:
+[1] ctmm_1.3.0        data.table_1.17.8
+
+loaded via a namespace (and not attached):
+ [1] codetools_0.2-20   Matrix_1.7-4       DEoptimR_1.1-4     lattice_0.22-7    
+ [5] Gmedian_1.2.7      magrittr_2.0.4     e1071_1.7-16       KernSmooth_2.23-26
+ [9] raster_3.6-32      classInt_0.4-11    sf_1.0-22          DBI_1.2.3         
+[13] terra_1.8-80       grid_4.5.2         proxy_0.4-27       class_7.3-23      
+[17] robustbase_0.99-6  compiler_4.5.2     tools_4.5.2        RSpectra_0.16-2   
+[21] sp_2.2-0           Rcpp_1.1.0         units_1.0-0       
