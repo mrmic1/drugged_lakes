@@ -37,7 +37,6 @@ tz <- "Europe/Stockholm"
 # 0. PATHS AND SETTINGS
 #==============================================================================
 
-filtered_data_path <- "./data/tracks_filtered/muddyfoot/"
 telem_path         <- "./data/telem_obj/muddyfoot/"
 save_ctmm_path     <- "./data/ctmm_fits/"
 output_path        <- "./outputs/muddyfoot/"
@@ -69,43 +68,35 @@ phases <- c("day", "night")
 # 1. LOAD DATA AND SPLIT INTO DAY AND NIGHT
 #==============================================================================
 
-muddyfoot_sub <- readRDS(paste0(filtered_data_path, "05_muddyfoot_sub.rds"))
-setDT(muddyfoot_sub)
-message("Loaded ", nrow(muddyfoot_sub), " positions for ",
-        uniqueN(muddyfoot_sub$individual_ID), " fish (05_muddyfoot_sub.rds)")
-stopifnot("Day/night label missing or unexpected" =
-            !anyNA(muddyfoot_sub$time_of_day) && all(muddyfoot_sub$time_of_day %in% c("Day", "Night")))
-
-fish <- unique(muddyfoot_sub[, .(individual_ID, species, treatment)])
-stopifnot("A fish has more than one species or treatment" = !anyDuplicated(fish$individual_ID),
-          "Species without a file name" = all(fish$species %in% names(species_file_names)))
-sp_file <- setNames(species_file_names[fish$species], fish$individual_ID)
-
-# Tracking objects from script 05 (same positions as 05_muddyfoot_sub.rds)
+# Tracking objects from script 05. Each position carries the day/night label
+# from script 01 (column time_of_day), and the species and treatment.
 tels_05 <- unlist(lapply(unname(species_file_names), function(sp) {
   readRDS(paste0(telem_path, sp, "_muddyfoot_tel_thinned_final.rds"))
 }), recursive = FALSE)
-n_sub <- muddyfoot_sub[, .N, by = individual_ID]
+message("Loaded ", sum(vapply(tels_05, nrow, numeric(1))), " positions for ",
+        length(tels_05), " fish (script 05 tracking objects)")
+
+fish <- rbindlist(lapply(names(tels_05), function(id) {
+  tel <- tels_05[[id]]
+  data.table(individual_ID = id, species = unique(as.character(tel$species)),
+             treatment = unique(as.character(tel$treatment)))
+}))
 stopifnot(
-  "Tracking objects differ in fish from 05_sub" = setequal(names(tels_05), fish$individual_ID),
-  "Tracking objects differ in positions from 05_sub; rerun script 05" =
-    all(vapply(n_sub$individual_ID, function(id) nrow(tels_05[[id]]), numeric(1)) == n_sub$N),
+  "A fish has more than one species or treatment" = !anyDuplicated(fish$individual_ID),
+  "Species without a file name" = all(fish$species %in% names(species_file_names)),
+  "Day/night label missing or unexpected" = all(vapply(tels_05, function(tel)
+    !anyNA(tel$time_of_day) && all(tel$time_of_day %in% c("Day", "Night")), logical(1))),
   "Fish do not share one projection" = length(unique(vapply(tels_05, projection, character(1)))) == 1
 )
+sp_file <- setNames(species_file_names[fish$species], fish$individual_ID)
 tel_projection <- projection(tels_05[[1]])
 
 # Positioning error by error group (from script 02, as in scripts 03 and 05)
 uere_by_class <- readRDS(paste0(telem_path, "muddyfoot_UERE_classes.rds"))$UERE[, "horizontal"]
 
-# Day/night label for each position of each tracking object, matched by time
-setkey(muddyfoot_sub, individual_ID, timestamp)
-stopifnot("Two positions of one fish share a time" =
-            !anyDuplicated(muddyfoot_sub[, .(individual_ID, timestamp)]))
-
 split_tel <- function(id) {
   tel <- tels_05[[id]]
-  label <- muddyfoot_sub[.(id, tel$timestamp), time_of_day]
-  stopifnot("A position has no day/night label" = !anyNA(label))
+  label <- tel$time_of_day
   out <- lapply(c(day = "Day", night = "Night"), function(lab) {
     part <- tel[label == lab, ]
     if (nrow(part) == 0) return(part)
