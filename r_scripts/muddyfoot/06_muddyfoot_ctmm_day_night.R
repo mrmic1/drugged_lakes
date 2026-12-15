@@ -238,6 +238,7 @@ for (sp in names(species_file_names)) {
   spf <- species_file_names[[sp]]
   for (ph in phases) {
     ids <- sort(phase_table[species == sp & phase == ph & modelled == TRUE, individual_ID])
+    if (length(ids) == 0) next
     fitted_ids <- ids[file.exists(vapply(ids, model_file, character(1), ph = ph, what = "best_fit"))]
     best_models <- setNames(lapply(fitted_ids, function(id) readRDS(model_file(id, ph, "best_fit"))), fitted_ids)
     selections  <- setNames(lapply(fitted_ids, function(id) readRDS(model_file(id, ph, "selection"))), fitted_ids)
