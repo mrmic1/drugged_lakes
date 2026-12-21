@@ -13,7 +13,8 @@
 #      at the lake centre; night = all other times, including twilight).
 #   2. Saves the day and night tracking objects for each species.
 #   3. Fits a movement model to each fish's day track and night track, with the
-#      same settings as scripts 03 and 05 (several at once, in parallel). Each
+#      same method as scripts 03 and 05, including the checks that the fit
+#      reached the best values (several at once, in parallel). Each
 #      model is saved as soon as it is done, so rerunning the script skips
 #      models already fitted for the same data.
 #   4. Combines the models by species and phase and writes a summary table.
@@ -29,6 +30,7 @@
 library(data.table)
 library(ctmm)
 library(parallel)
+source("R/ctmm_fit_functions.R")
 
 Sys.setenv(TZ = "Europe/Stockholm")
 tz <- "Europe/Stockholm"
@@ -165,20 +167,22 @@ model_file <- function(id, ph, what) file.path(fit_dir(sp_file[[id]]), paste0(id
 # What a model was fitted to; a rerun refits the model if this has changed
 data_info <- function(tel) list(positions = nrow(tel), first = min(tel$t), last = max(tel$t))
 
-# Same settings as scripts 03 and 05: initial guess with location error, then
-# model selection by maximum likelihood and AICc
+# Same method as scripts 03 and 05: fit_ctmm_checked() (R/ctmm_fit_functions.R),
+# by maximum likelihood and AICc. The fish's full-track model from script 05
+# is used as one extra starting point.
 fit_one <- function(task) {
   start <- Sys.time()
   result <- tryCatch({
-    guess <- ctmm::ctmm.guess(task$tel, CTMM = ctmm::ctmm(error = TRUE), interactive = FALSE)
-    selection <- ctmm::ctmm.select(task$tel, CTMM = guess, method = "ML", IC = "AICc", verbose = TRUE)
-    saveRDS(selection, task$selection_file)
-    saveRDS(selection[[1]], task$best_file)
+    starts <- if (file.exists(task$start_file)) list(full_track = readRDS(task$start_file)) else list()
+    fit <- fit_ctmm_checked(task$tel, starts)
+    saveRDS(fit[c("comparison", "searches", "checks")], task$check_file)
+    saveRDS(fit$model, task$best_file)
+    unlink(task$old_selection_file)
     saveRDS(task$info, task$info_file)
-    list(success = TRUE, error = NA_character_)
-  }, error = function(e) list(success = FALSE, error = conditionMessage(e)))
+    list(success = TRUE, error = NA_character_, converged = fit$checks$converged)
+  }, error = function(e) list(success = FALSE, error = conditionMessage(e), converged = NA))
   data.frame(individual_ID = task$id, phase = task$phase, success = result$success,
-             error = result$error, positions = nrow(task$tel),
+             error = result$error, converged = result$converged, positions = nrow(task$tel),
              minutes = round(as.numeric(difftime(Sys.time(), start, units = "mins")), 2),
              finished = format(Sys.time(), "%Y-%m-%d %H:%M:%S"))
 }
@@ -188,7 +192,10 @@ tasks <- lapply(seq_len(nrow(to_model)), function(i) {
   id <- to_model$individual_ID[i]; ph <- to_model$phase[i]
   tel <- tels_split[[id]][[ph]]
   list(id = id, phase = ph, tel = tel, info = data_info(tel),
-       best_file = model_file(id, ph, "best_fit"), selection_file = model_file(id, ph, "selection"),
+       best_file = model_file(id, ph, "best_fit"), check_file = model_file(id, ph, "fit_check"),
+       old_selection_file = model_file(id, ph, "selection"),
+       start_file = file.path(save_ctmm_path, paste0("cow_paradise_", sp_file[[id]], "_fits"),
+                              paste0(id, "_ctmm_best_fit.rds")),
        info_file = model_file(id, ph, "data_info"))
 })
 names(tasks) <- paste(to_model$individual_ID, to_model$phase, sep = "_")
@@ -209,16 +216,21 @@ if (length(tasks) > 0) {
   message("\n=== Fitting ", length(tasks), " models on ", min(n_cores, length(tasks)), " of ",
           detectCores(), " cores (", format(Sys.time(), "%Y-%m-%d %H:%M"), ") ===")
   cl <- makeCluster(min(n_cores, length(tasks)))
-  invisible(clusterEvalQ(cl, library(ctmm)))
+  invisible(clusterEvalQ(cl, {library(ctmm); source("R/ctmm_fit_functions.R")}))
   fit_log <- rbindlist(clusterApplyLB(cl, unname(tasks), fit_one))
   stopCluster(cl)
-  fit_log_file <- paste0(log_path, "06_cow_day_night_fit_log.csv")
+  # New log name: the old log has no column for the checks
+  fit_log_file <- paste0(log_path, "06_cow_day_night_fit_log_checked.csv")
   fwrite(fit_log, fit_log_file, append = file.exists(fit_log_file))
   message("Fitted: ", sum(fit_log$success), " of ", nrow(fit_log), " models")
   if (any(!fit_log$success)) {
     warning("ctmm fitting failed for: ",
             paste0(fit_log[success == FALSE, paste0(individual_ID, " ", phase, " (", error, ")")],
                    collapse = "; "))
+  }
+  if (any(fit_log$converged %in% FALSE)) {
+    warning("Fitted, but did not pass every check (see <ID>_<phase>_ctmm_fit_check.rds): ",
+            paste(fit_log[converged %in% FALSE, paste(individual_ID, phase)], collapse = ", "))
   }
 }
 rm(tasks)
@@ -241,9 +253,13 @@ for (sp in names(species_file_names)) {
     if (length(ids) == 0) next
     fitted_ids <- ids[file.exists(vapply(ids, model_file, character(1), ph = ph, what = "best_fit"))]
     best_models <- setNames(lapply(fitted_ids, function(id) readRDS(model_file(id, ph, "best_fit"))), fitted_ids)
-    selections  <- setNames(lapply(fitted_ids, function(id) readRDS(model_file(id, ph, "selection"))), fitted_ids)
+    # Fits made before the checks were added have no check file (NA in the table)
+    fit_checks  <- setNames(lapply(fitted_ids, function(id) {
+      f <- model_file(id, ph, "fit_check")
+      if (file.exists(f)) readRDS(f) else NULL
+    }), fitted_ids)
     saveRDS(best_models, file.path(fit_dir(spf), paste0("cow_paradise_", spf, "_", ph, "_best_models.rds")))
-    saveRDS(selections, file.path(fit_dir(spf), paste0("cow_paradise_", spf, "_", ph, "_all_selections.rds")))
+    saveRDS(fit_checks, file.path(fit_dir(spf), paste0("cow_paradise_", spf, "_", ph, "_all_fit_checks.rds")))
     stopifnot("A model's projection differs from the tracking objects" =
                 all(vapply(best_models, function(m) m@info$projection, character(1)) == tel_projection))
     for (id in fitted_ids) {
@@ -252,6 +268,7 @@ for (sp in names(species_file_names)) {
       model_rows[[paste(id, ph)]] <- data.table(
         individual_ID = id, species = sp, treatment = fish[individual_ID == id, treatment],
         phase = ph, positions = nrow(tels_split[[id]][[ph]]), model = s$name, AICc = m$AICc,
+        fit_checks_passed = if (is.null(fit_checks[[id]])) NA else fit_checks[[id]]$checks$converged,
         area_m2 = ci_value(s$CI, "area"),
         area_m2_low = ci_value(s$CI, "area", "low"), area_m2_high = ci_value(s$CI, "area", "high"),
         tau_position_h = ci_value(s$CI, "τ[position]") / 3600,

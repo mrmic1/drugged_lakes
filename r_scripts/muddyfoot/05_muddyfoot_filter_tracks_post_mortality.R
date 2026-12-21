@@ -11,8 +11,10 @@
 #      and the tracking objects for each species (used by 08-10).
 #   4. Movement models: a fish that lost no positions has exactly the same
 #      data as in script 03, so its 03 model is copied. Only the shortened
-#      fish are refitted (several at once, in parallel). Each is saved as soon
-#      as it is done, so rerunning the script skips fish already refitted.
+#      fish are refitted (several at once, in parallel), with checks that the
+#      fit really reached the best values (see R/ctmm_fit_functions.R). Each is
+#      saved as soon as it is done, so rerunning the script skips fish already
+#      refitted.
 #   5. Combines the models by species and writes a table of the chosen models.
 #
 # The tracking objects are taken from script 03 and only shortened here, so
@@ -25,6 +27,7 @@
 library(data.table)
 library(ctmm)
 library(parallel)
+source("R/ctmm_fit_functions.R")
 
 Sys.setenv(TZ = "Europe/Stockholm")
 tz <- "Europe/Stockholm"
@@ -216,10 +219,18 @@ dir.create(log_path, recursive = TRUE, showWarnings = FALSE)
 model_file <- function(id, what) file.path(fit_dir_out(sp_file[[id]]), paste0(id, "_ctmm_", what, ".rds"))
 
 # 4.1 Unchanged fish: copy the 03 model --------------------------------------
+# The check file (fit_check) is copied too; fits made before the checks were
+# added have a list of candidate models (selection) instead.
+model_parts <- c("best_fit", "fit_check", "selection")
 for (id in copied_ids) {
-  for (what in c("best_fit", "selection")) {
+  for (what in model_parts) {
     from <- file.path(fit_dir_03(sp_file[[id]]), paste0(id, "_ctmm_", what, ".rds"))
-    stopifnot(file.copy(from, model_file(id, what), overwrite = TRUE, copy.date = TRUE))
+    if (file.exists(from)) {
+      stopifnot(file.copy(from, model_file(id, what), overwrite = TRUE, copy.date = TRUE))
+    } else {
+      stopifnot("No 03 model to copy" = what != "best_fit")
+      unlink(model_file(id, what))
+    }
   }
   unlink(model_file(id, "cut_info"))
 }
@@ -227,32 +238,36 @@ message("\nCopied the 03 model for ", length(copied_ids), " fish")
 
 # Fish left out: remove any old model so it is not picked up by mistake
 for (id in setdiff(observed$individual_ID, kept_ids)) {
-  unlink(c(model_file(id, "best_fit"), model_file(id, "selection"), model_file(id, "cut_info")))
+  unlink(c(vapply(model_parts, model_file, character(1), id = id), model_file(id, "cut_info")))
 }
 
 # 4.2 Shortened fish: refit ----------------------------------------------------
-# Same settings as script 03: initial guess with location error, then model
-# selection by maximum likelihood and AICc. The cut time is saved with each
-# model, so a rerun refits the fish if its cut time has changed.
+# Same method as script 03: fit_ctmm_checked() (R/ctmm_fit_functions.R), by
+# maximum likelihood and AICc. The fish's 03 model (full track) is used as one
+# extra starting point. The cut time is saved with each model, so a rerun
+# refits the fish if its cut time has changed.
 fit_one_fish <- function(task) {
   start <- Sys.time()
   result <- tryCatch({
-    guess <- ctmm::ctmm.guess(task$tel, CTMM = ctmm::ctmm(error = TRUE), interactive = FALSE)
-    selection <- ctmm::ctmm.select(task$tel, CTMM = guess, method = "ML", IC = "AICc", verbose = TRUE)
-    saveRDS(selection, task$selection_file)
-    saveRDS(selection[[1]], task$best_file)
+    starts <- if (file.exists(task$start_file)) list(full_track = readRDS(task$start_file)) else list()
+    fit <- fit_ctmm_checked(task$tel, starts)
+    saveRDS(fit[c("comparison", "searches", "checks")], task$check_file)
+    saveRDS(fit$model, task$best_file)
+    unlink(task$old_selection_file)
     saveRDS(list(cut_time = task$cut_time, positions = nrow(task$tel)), task$cut_info_file)
-    list(success = TRUE, error = NA_character_)
-  }, error = function(e) list(success = FALSE, error = conditionMessage(e)))
+    list(success = TRUE, error = NA_character_, converged = fit$checks$converged)
+  }, error = function(e) list(success = FALSE, error = conditionMessage(e), converged = NA))
   data.frame(individual_ID = task$id, success = result$success, error = result$error,
-             positions = nrow(task$tel),
+             converged = result$converged, positions = nrow(task$tel),
              minutes = round(as.numeric(difftime(Sys.time(), start, units = "mins")), 2),
              finished = format(Sys.time(), "%Y-%m-%d %H:%M:%S"))
 }
 
 tasks <- lapply(setNames(refit_ids, refit_ids), function(id) {
   list(id = id, tel = tels_cut[[id]], cut_time = cut_lookup[individual_ID == id, cut_time],
-       best_file = model_file(id, "best_fit"), selection_file = model_file(id, "selection"),
+       best_file = model_file(id, "best_fit"), check_file = model_file(id, "fit_check"),
+       old_selection_file = model_file(id, "selection"),
+       start_file = file.path(fit_dir_03(sp_file[[id]]), paste0(id, "_ctmm_best_fit.rds")),
        cut_info_file = model_file(id, "cut_info"))
 })
 already_refitted <- names(tasks)[vapply(tasks, function(task) {
@@ -272,15 +287,20 @@ if (length(tasks) > 0) {
   message("\n=== Refitting ", length(tasks), " fish on ", min(n_cores, length(tasks)), " of ",
           detectCores(), " cores (", format(Sys.time(), "%Y-%m-%d %H:%M"), ") ===")
   cl <- makeCluster(min(n_cores, length(tasks)))
-  clusterEvalQ(cl, library(ctmm))
+  invisible(clusterEvalQ(cl, {library(ctmm); source("R/ctmm_fit_functions.R")}))
   fit_log <- rbindlist(clusterApplyLB(cl, tasks, fit_one_fish))
   stopCluster(cl)
-  fit_log_file <- paste0(log_path, "05_muddyfoot_fit_log.csv")
+  # New log name: the old log has no column for the checks
+  fit_log_file <- paste0(log_path, "05_muddyfoot_fit_log_checked.csv")
   fwrite(fit_log, fit_log_file, append = file.exists(fit_log_file))
   message("Refitted: ", sum(fit_log$success), " of ", nrow(fit_log), " fish")
   if (any(!fit_log$success)) {
     warning("ctmm fitting failed for: ",
             paste0(fit_log[success == FALSE, paste0(individual_ID, " (", error, ")")], collapse = "; "))
+  }
+  if (any(fit_log$converged %in% FALSE)) {
+    warning("Refitted, but did not pass every check (see <ID>_ctmm_fit_check.rds): ",
+            paste(fit_log[converged %in% FALSE, individual_ID], collapse = ", "))
   }
 }
 rm(tasks)
@@ -300,11 +320,15 @@ for (sp in names(species_file_names)) {
   ids <- sort(intersect(kept_ids, observed[species == sp, individual_ID]))
   fitted_ids <- ids[file.exists(vapply(ids, model_file, character(1), what = "best_fit"))]
   best_models <- setNames(lapply(fitted_ids, function(id) readRDS(model_file(id, "best_fit"))), fitted_ids)
-  selections  <- setNames(lapply(fitted_ids, function(id) readRDS(model_file(id, "selection"))), fitted_ids)
+  # Fits made before the checks were added have no check file (NA in the table)
+  fit_checks  <- setNames(lapply(fitted_ids, function(id) {
+    f <- model_file(id, "fit_check")
+    if (file.exists(f)) readRDS(f) else NULL
+  }), fitted_ids)
   saveRDS(best_models, file.path(fit_dir_out(species_file_names[[sp]]),
                                  paste0("muddyfoot_", species_file_names[[sp]], "_best_models.rds")))
-  saveRDS(selections, file.path(fit_dir_out(species_file_names[[sp]]),
-                                paste0("muddyfoot_", species_file_names[[sp]], "_all_selections.rds")))
+  saveRDS(fit_checks, file.path(fit_dir_out(species_file_names[[sp]]),
+                                paste0("muddyfoot_", species_file_names[[sp]], "_all_fit_checks.rds")))
   stopifnot("A model's projection differs from the tracking objects" =
               all(vapply(best_models, function(m) m@info$projection, character(1)) == tel_projection))
   for (id in fitted_ids) {
@@ -314,6 +338,7 @@ for (sp in names(species_file_names)) {
       individual_ID = id, species = sp, treatment = observed[individual_ID == id, treatment],
       source = fifelse(id %in% refit_ids, "refitted (shortened track)", "copied from 03"),
       positions = nrow(tels_cut[[id]]), model = s$name, AICc = m$AICc,
+      fit_checks_passed = if (is.null(fit_checks[[id]])) NA else fit_checks[[id]]$checks$converged,
       area_m2 = ci_value(s$CI, "area"),
       tau_position_h = ci_value(s$CI, "τ[position]") / 3600,
       tau_velocity_s = ci_value(s$CI, "τ[velocity]"),

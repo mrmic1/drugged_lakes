@@ -7,8 +7,9 @@
 #      positioning error estimated in script 02.
 #   2. Saves the tracking objects for each species.
 #   3. Fits a movement model to each fish (several fish at once, in
-#      parallel). Each fish is saved as soon as it is done, so if the run
-#      stops, rerunning the script skips the fish already fitted.
+#      parallel), with checks that the fit really reached the best values
+#      (see R/ctmm_fit_functions.R). Each fish is saved as soon as it is done,
+#      so if the run stops, rerunning the script skips the fish already fitted.
 #   4. Combines the fits by species and writes a table of the chosen models.
 #   5. Optional: diagnostic plots.
 #
@@ -22,6 +23,7 @@
 library(data.table)
 library(ctmm)
 library(parallel)
+source("R/ctmm_fit_functions.R")
 
 Sys.setenv(TZ = "Europe/Stockholm")
 
@@ -218,9 +220,10 @@ species_fit_dir <- function(sp) {
 for (sp in names(species_file_names)) dir.create(species_fit_dir(sp), recursive = TRUE, showWarnings = FALSE)
 dir.create(log_path, recursive = TRUE, showWarnings = FALSE)
 
-# Fit one fish: initial guess (with location error), then model selection.
-# The selection list and the best model are saved immediately, so a stopped
-# run loses at most the fish being fitted.
+# Fit one fish with fit_ctmm_checked() (R/ctmm_fit_functions.R): OU and OUF
+# models are searched from several starting points, compared by AICc, and
+# checked. The best model and the check results (model comparison and checks)
+# are saved immediately, so a stopped run loses at most the fish being fitted.
 # Models are fitted by maximum likelihood (ML) rather than ctmm's default
 # (pHREML) because it is faster. With thousands of positions per fish the two
 # give practically the same result, and these models are only used to
@@ -228,14 +231,16 @@ dir.create(log_path, recursive = TRUE, showWarnings = FALSE)
 fit_one_fish <- function(task) {
   start <- Sys.time()
   result <- tryCatch({
-    guess <- ctmm::ctmm.guess(task$tel, CTMM = ctmm::ctmm(error = TRUE), interactive = FALSE)
-    selection <- ctmm::ctmm.select(task$tel, CTMM = guess, method = "ML", IC = "AICc",
-                                   verbose = TRUE)
-    saveRDS(selection, file.path(task$out_dir, paste0(task$id, "_ctmm_selection.rds")))
-    saveRDS(selection[[1]], file.path(task$out_dir, paste0(task$id, "_ctmm_best_fit.rds")))
-    list(success = TRUE, error = NA_character_)
-  }, error = function(e) list(success = FALSE, error = conditionMessage(e)))
+    fit <- fit_ctmm_checked(task$tel)
+    saveRDS(fit[c("comparison", "searches", "checks")],
+            file.path(task$out_dir, paste0(task$id, "_ctmm_fit_check.rds")))
+    saveRDS(fit$model, file.path(task$out_dir, paste0(task$id, "_ctmm_best_fit.rds")))
+    # Old candidate list from the method used before the checks were added
+    unlink(file.path(task$out_dir, paste0(task$id, "_ctmm_selection.rds")))
+    list(success = TRUE, error = NA_character_, converged = fit$checks$converged)
+  }, error = function(e) list(success = FALSE, error = conditionMessage(e), converged = NA))
   data.frame(individual_ID = task$id, success = result$success, error = result$error,
+             converged = result$converged,
              minutes = round(as.numeric(difftime(Sys.time(), start, units = "mins")), 2),
              finished = format(Sys.time(), "%Y-%m-%d %H:%M:%S"))
 }
@@ -265,7 +270,7 @@ message("\n=== Fitting ", length(tasks), " fish on ", n_cores, " of ", detectCor
 fit_log <- NULL
 if (length(tasks) > 0) {
   cl <- makeCluster(min(n_cores, length(tasks)))
-  clusterEvalQ(cl, library(ctmm))
+  invisible(clusterEvalQ(cl, {library(ctmm); source("R/ctmm_fit_functions.R")}))
   # clusterApplyLB sends each worker only the fish it is fitting, and hands
   # out the next fish as soon as a worker is free
   fit_log <- rbindlist(clusterApplyLB(cl, tasks, fit_one_fish))
@@ -274,13 +279,18 @@ if (length(tasks) > 0) {
   gc()
 
   fit_log[, species := tel_species[individual_ID]]
-  fit_log_file <- paste0(log_path, "03_BT_fit_log.csv")
+  # New log name: the old log has no column for the checks
+  fit_log_file <- paste0(log_path, "03_BT_fit_log_checked.csv")
   fwrite(fit_log, fit_log_file, append = file.exists(fit_log_file))
   message("Fitted: ", sum(fit_log$success), " of ", nrow(fit_log), " fish; total ",
           round(sum(fit_log$minutes) / 60, 1), " worker-hours")
   if (any(!fit_log$success)) {
     warning("ctmm fitting failed for: ",
             paste0(fit_log[success == FALSE, paste0(individual_ID, " (", error, ")")], collapse = "; "))
+  }
+  if (any(fit_log$converged %in% FALSE)) {
+    warning("Fitted, but did not pass every check (see <ID>_ctmm_fit_check.rds): ",
+            paste(fit_log[converged %in% FALSE, individual_ID], collapse = ", "))
   }
 }
 
@@ -306,12 +316,14 @@ for (sp in names(species_file_names)) {
   best_models <- setNames(lapply(fitted_ids, function(id) {
     readRDS(file.path(out_dir, paste0(id, "_ctmm_best_fit.rds")))
   }), fitted_ids)
-  selections <- setNames(lapply(fitted_ids, function(id) {
-    readRDS(file.path(out_dir, paste0(id, "_ctmm_selection.rds")))
+  # Fits made before the checks were added have no check file (NA in the table)
+  fit_checks <- setNames(lapply(fitted_ids, function(id) {
+    f <- file.path(out_dir, paste0(id, "_ctmm_fit_check.rds"))
+    if (file.exists(f)) readRDS(f) else NULL
   }), fitted_ids)
 
   saveRDS(best_models, file.path(out_dir, paste0("BT_", species_file_names[[sp]], "_best_models.rds")))
-  saveRDS(selections, file.path(out_dir, paste0("BT_", species_file_names[[sp]], "_all_selections.rds")))
+  saveRDS(fit_checks, file.path(out_dir, paste0("BT_", species_file_names[[sp]], "_all_fit_checks.rds")))
   all_fit_projections <- c(all_fit_projections,
                            vapply(best_models, function(m) m@info$projection, character(1)))
 
@@ -322,7 +334,7 @@ for (sp in names(species_file_names)) {
       individual_ID = id, species = sp,
       treatment = observed[individual_ID == id, treatment],
       model = s$name, method = m$method, AICc = m$AICc,
-      n_candidate_models = length(selections[[id]]),
+      fit_checks_passed = if (is.null(fit_checks[[id]])) NA else fit_checks[[id]]$checks$converged,
       area_m2 = ci_value(s$CI, "area"),
       area_low_m2 = ci_value(s$CI, "area", "low"), area_high_m2 = ci_value(s$CI, "area", "high"),
       tau_position_h = ci_value(s$CI, "τ[position]") / 3600,
