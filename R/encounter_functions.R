@@ -7,7 +7,7 @@
 # only supply their own file locations and fish. If a setting here is
 # changed, rerun 04b for every lake (and 04a too if grid_interval_s changes).
 #
-# Needs the packages data.table, ctmm and sf.
+# Needs the packages data.table, ctmm, sf and suncalc.
 #==============================================================================
 
 #------------------------------------------------------------------------------
@@ -42,6 +42,11 @@ sensitivity_distances_m <- c(1, 0.5)
 # more than this many minutes without being close (a fish moving around the
 # 2 m line would otherwise count as many short events).
 event_break_min <- 5
+
+## Time of day ----
+# Location used for sunrise, sunset, dawn and dusk (degrees)
+lakes_lat <- 63.77
+lakes_lon <- 20.05
 
 ## Predation and mortality ----
 # Signatures of telemetry-inferred predation and mortality.
@@ -108,6 +113,24 @@ release_window_h    <- 2
 #     For checking by hand, the last pike encounter in the
 #     earlier_encounter_h before the onset is also reported.
 earlier_encounter_h <- 24
+#
+#     Tag still at the end of tracking, with few positions a day. Some tags
+#     that stop moving are heard only a few times a day, so their days are
+#     never assessed by the daily rule above. Here all positions from a
+#     start hour to the end of tracking are pooled: the tag counts as still
+#     if at least still_end_share of them lie within still_end_radius_m of
+#     their median position. The start hour is moved back one hour at a time
+#     (hours with positions); the earliest start that passes is kept, and
+#     the search stops after still_end_max_fails hours in a row fail (one
+#     day of hourly positions). Only runs of still_end_min_days or more are reported.
+#     Live fish can rest this still for days, so this only flags a fish for
+#     checking by hand; it does not propose a fate or a cut time.
+#     The radius covers the spread of the two still tags found by hand in
+#     Lake B (95% of positions within 2.0 and 2.1 m).
+still_end_radius_m <- 2
+still_end_share    <- 0.9
+still_end_min_days <- 1
+still_end_max_fails <- 24
 #
 # (c) Tracking ended early: the last position is more than track_end_gap_h
 #     before the last position of any fish, and the fish was not recovered.
@@ -392,6 +415,42 @@ daily_prey_encounters <- function(d, distances_m, interval_s, break_min) {
   setorder(out, Prey_ID, Date)[]
 }
 
+# Sunrise, sunset and the limits of dawn and dusk for each date, in seconds
+# (the same scale as t). Dawn runs from nautical dawn to sunrise and dusk
+# from sunset to nautical dusk. All three lakes are close enough together to
+# share one location.
+sun_limits <- function(dates) {
+  sun <- as.data.table(suncalc::getSunlightTimes(
+    date = sort(unique(as.Date(dates))), lat = lakes_lat, lon = lakes_lon, tz = "Europe/Stockholm",
+    keep = c("nauticalDawn", "sunrise", "sunset", "nauticalDusk")))
+  sun[, .(Date = date, dawn_t = as.numeric(nauticalDawn), sunrise_t = as.numeric(sunrise),
+          sunset_t = as.numeric(sunset), dusk_t = as.numeric(nauticalDusk))]
+}
+
+# Hourly table for each prey fish, near any pike, for the time-of-day models.
+# One row per prey, date, clock hour and period of the day (night, dawn, day,
+# dusk); an hour in which the period changes has two rows. As in the daily
+# table, a time point counts once however many pike are close.
+# tracked_min: minutes the prey was tracked together with at least one pike.
+# pike_tracked_min: the same, summed over pike.
+# close_min_<d>: minutes close to one or more pike.
+hourly_prey_encounters <- function(d, distances_m, interval_s) {
+  step_min <- interval_s / 60
+  per_time <- d[, .(n_pike = .N, est = min(est)), by = .(Prey_ID, Species, t, Date)]
+  per_time[, hour := as.POSIXlt(t, origin = "1970-01-01", tz = "Europe/Stockholm")$hour]
+  per_time[sun_limits(per_time$Date), on = "Date",
+           period := fcase(t >= i.dawn_t    & t < i.sunrise_t, "Dawn",
+                           t >= i.sunrise_t & t < i.sunset_t,  "Day",
+                           t >= i.sunset_t  & t < i.dusk_t,    "Dusk",
+                           default = "Night")]
+  stopifnot(!anyNA(per_time$period))
+  out <- per_time[, c(list(tracked_min = .N * step_min, pike_tracked_min = sum(n_pike) * step_min),
+                      setNames(lapply(distances_m, function(D) sum(est <= D) * step_min),
+                               paste0("close_min_", dist_label(distances_m)))),
+                  by = .(Prey_ID, Species, Date, hour, period)]
+  setorder(out, Prey_ID, Date, hour, period)[]
+}
+
 # Predation signatures -----------------------------------------------------
 
 # Hourly median position of one track (hours with at least min_n positions),
@@ -526,6 +585,31 @@ stationary_to_end <- function(tel, h, thr) {
     if (nrow(cand)) onset <- min(cand$hour, first$day_start)
   }
   list(first_day = first$Date, n_days = n_end, onset = onset)
+}
+
+# Tag still at the end of tracking, judged on all positions pooled (see the
+# predation and mortality settings above). Returns the time of the first
+# still position, the length of the still run in days and its number of
+# positions; NA when the run is shorter than still_end_min_days.
+still_at_end <- function(tel) {
+  none <- list(onset = NA_real_, days = NA_real_, positions = NA_integer_)
+  d <- data.table(t = tel$t, x = tel$x, y = tel$y)
+  if (!nrow(d)) return(none)
+  setorder(d, t)
+  is_still <- function(z) mean(sqrt((z$x - median(z$x))^2 + (z$y - median(z$y))^2) <= still_end_radius_m) >= still_end_share
+  # Move back one hour (with positions) at a time and keep the earliest start
+  # that passes. A few positions can be off, so stop only after
+  # still_end_max_fails hours in a row fail
+  start <- NA_real_; fails <- 0
+  for (h in rev(unique(floor(d$t / 3600) * 3600))) {
+    if (is_still(d[t >= h])) { start <- h; fails <- 0 } else fails <- fails + 1
+    if (fails >= still_end_max_fails) break
+  }
+  if (is.na(start)) return(none)
+  run <- d[t >= start]
+  days <- (max(run$t) - min(run$t)) / 86400
+  if (days < still_end_min_days) return(none)
+  list(onset = min(run$t), days = days, positions = nrow(run))
 }
 
 # Stationary tags and any pike encounter just before. For each prey that is

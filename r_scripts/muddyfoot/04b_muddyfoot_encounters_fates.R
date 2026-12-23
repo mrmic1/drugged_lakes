@@ -29,6 +29,7 @@ suppressPackageStartupMessages({
   library(ctmm)         # Telemetry objects
   library(data.table)   # Fast data operations
   library(sf)           # Spatial data (reference tag positions)
+  library(suncalc)      # Sunrise and sunset times
 })
 Sys.setenv(TZ = "Europe/Stockholm")
 source("./R/encounter_functions.R")
@@ -189,6 +190,14 @@ ingestion <- ingestion_candidates(hourly_coloc, prey_hours, pike_hours, main_eve
 prey_tels <- c(tels$perch, tels$roach)
 release <- release_candidates(prey_tels[search_ids], prey_hours[search_ids], main_events, stationary_ref)
 
+# Tags still at the end of tracking with few positions a day, which the
+# daily rule cannot assess (flagged for checking only)
+still_end <- rbindlist(lapply(search_ids, function(id) {
+  s <- still_at_end(prey_tels[[id]])
+  data.table(Prey_ID = id, still_end_onset = as_time(s$onset), still_end_days = round(s$days, 2),
+             still_end_positions = s$positions)
+}))
+
 # Daily position spread of every prey fish and the thresholds, for the
 # check pages drawn by script 04c
 daily_spread_tbl <- rbindlist(lapply(prey_ids, function(id) {
@@ -228,6 +237,7 @@ rel <- release[, .(Prey_ID, stationary_onset = as_time(stationary_onset), statio
                    release_gap_h, release_min_distance_m, release_close_min, other_pike_in_window,
                    earlier_pike, earlier_encounter_gap_h, earlier_close_min)]
 candidates <- merge(candidates, rel, by = "Prey_ID", all.x = TRUE)
+candidates <- merge(candidates, still_end, by = "Prey_ID", all.x = TRUE)
 
 # Signature, in order of strength of evidence. A tag already stationary
 # before co-location began is not counted as ingestion.
@@ -239,6 +249,7 @@ candidates[, signature := fcase(
   !is.na(release_pike),                               "encounter then stationary",
   !is.na(stationary_onset),                           "stationary, no encounter before",
   !is.na(predator),                                   "possible ingestion (pike not seen swimming)",
+  !is.na(still_end_onset),                            "tag still at end of tracking",
   track_ended_early & found_dead == 0,                "tracking ended early",
   default = "none")]
 candidates[, inferred_pike := fcase(
@@ -249,6 +260,7 @@ candidates[, inferred_date := as.Date(fcase(
   signature %in% c("ingestion", "possible ingestion (pike not seen swimming)"),
     fifelse(is.na(first_encounter), colocation_start, first_encounter),
   signature %in% c("encounter then stationary", "stationary, no encounter before"), stationary_onset,
+  signature == "tag still at end of tracking", still_end_onset,
   signature == "tracking ended early", track_end),
   tz = tz)]
 # Where the tag went after co-location: still with the pike at the end of
@@ -299,6 +311,10 @@ rm(hourly_coloc); invisible(gc())
 #   telemetry-inferred mortality   - stationary with no encounter before
 #   fate unknown, possible predation - co-location with a pike that was
 #                                    not seen swimming (check by hand)
+#   fate unknown, tag still at end (check) - positions stay in one spot to
+#                                    the end of tracking, too few a day for
+#                                    the daily rule (live fish can also rest
+#                                    like this, so check by hand)
 #   fate unknown, tracking ended early
 #   fate unknown                   - not found, no signature
 # Cut time: start of the first encounter with the inferred predator (or of
@@ -319,6 +335,7 @@ fate[, proposed_fate := fcase(
   signature == "encounter then stationary",      "telemetry-inferred predation, tag released",
   signature == "stationary, no encounter before", "telemetry-inferred mortality",
   signature == "possible ingestion (pike not seen swimming)", "fate unknown, possible predation",
+  signature == "tag still at end of tracking",   "fate unknown, tag still at end (check)",
   signature == "tracking ended early",           "fate unknown, tracking ended early",
   default =                                      "fate unknown")]
 fate[, proposed_cut_time := as_time(fcase(
@@ -337,6 +354,7 @@ fate[, conflict := fcase(
 fate_cols <- c("Prey_ID", "Species", "prey_treatment", "found_alive", "found_predated", "found_dead",
                "drain_down_notes", "signature", "evidence", "inferred_pike", "pike_treatment",
                "runner_up", "ambiguous", "earlier_pike", "earlier_encounter_gap_h",
+               "still_end_onset", "still_end_days", "still_end_positions",
                "track_end", "proposed_fate", "proposed_cut_time", "conflict")
 fate <- fate[, ..fate_cols]
 fate[, `:=`(final_fate = NA_character_, final_cut_time = as.POSIXct(NA), final_pike = NA_character_,
@@ -417,6 +435,13 @@ daily_pair_analysis <- merge(merge(daily_pair_analysis, prey_trt, by = "Prey_ID"
 setorder(daily_prey_analysis, Prey_ID, Date); setorder(daily_pair_analysis, Prey_ID, Pred_ID, Date)
 fwrite(daily_prey_analysis, file.path(paths$encounters, "muddyfoot_daily_prey_encounters_analysis.csv"))
 fwrite(daily_pair_analysis, file.path(paths$encounters, "muddyfoot_daily_pair_encounters_analysis.csv"))
+
+# The same by hour and period of the day (night, dawn, day, dusk), for the
+# time-of-day models
+hourly_prey_analysis <- hourly_prey_encounters(analysis_distances, encounter_distances_m, grid_interval_s)
+hourly_prey_analysis <- merge(hourly_prey_analysis, prey_trt, by = "Prey_ID")
+setorder(hourly_prey_analysis, Prey_ID, Date, hour, period)
+fwrite(hourly_prey_analysis, file.path(paths$encounters, "muddyfoot_hourly_prey_encounters_analysis.csv"))
 
 ## 6.3 Encounter rate per prey fish ----
 # Sums over days of time close, events and paired tracking hours, and the
